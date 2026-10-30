@@ -500,6 +500,26 @@
     applyThreadProjectState(state, Boolean(payload));
     return state;
   };
+  const applyProjectSnapshot = (snapshot) => {
+    if (!snapshot || !Array.isArray(snapshot.projects)) return;
+    for (const key of Object.keys(projectState)) delete projectState[key];
+    for (const project of snapshot.projects) projectState[project.id] = project;
+    projects.splice(0, projects.length, ...snapshot.projects);
+    globalState.set("local-projects", { ...projectState });
+    globalState.set("project-order", snapshot.projectOrder || projects.map(project => project.id));
+    globalState.set("selected-project", snapshot.selectedProject || null);
+  };
+  const projectRequest = async (method, params = {}) => {
+    const response = await fetch("/__bridge/projects", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ method, params })
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "project request failed");
+    applyProjectSnapshot(payload.snapshot);
+    return payload.result;
+  };
   const assignmentForProject = (projectId) => projectId == null
     ? null
     : { projectKind: "local", projectId };
@@ -629,6 +649,39 @@
     stat: (filePath) => localFileRequest("stat", filePath),
     read: (filePath) => localFileRequest("read", filePath),
     list: (directoryPath) => localFileRequest("list", directoryPath),
+  };
+  let workspaceRootPickerPending = false;
+  const chooseWorkspaceRoot = async (message) => {
+    // A browser directory handle cannot identify a directory on the backend.
+    // Return the verified backend path through the official picker event.
+    if (workspaceRootPickerPending) return;
+    workspaceRootPickerPending = true;
+    try {
+      if (message.hostId != null && message.hostId !== "local") {
+        throw new Error("\u6682\u4e0d\u652f\u6301\u9009\u62e9\u8fdc\u7a0b\u8bbe\u5907\u6587\u4ef6\u5939");
+      }
+      const input = window.prompt("\u8bf7\u8f93\u5165\u540e\u7aef\u7535\u8111\u4e0a\u7684\u6587\u4ef6\u5939\u7edd\u5bf9\u8def\u5f84", "");
+      if (input == null || !input.trim()) {
+        reply({ type: "workspace-root-option-add-canceled" });
+        return;
+      }
+      let root = input.trim();
+      if (root.startsWith('"') && root.endsWith('"')) root = root.slice(1, -1);
+      if (!/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(root)) {
+        throw new Error("\u8bf7\u8f93\u5165\u6587\u4ef6\u5939\u7684\u7edd\u5bf9\u8def\u5f84");
+      }
+      const file = await localFileRequest("stat", root);
+      if (file.kind !== "directory") {
+        throw new Error("\u8be5\u8def\u5f84\u4e0d\u662f\u6587\u4ef6\u5939");
+      }
+      reply({ type: "workspace-root-option-picked", root: file.path });
+    } catch (error) {
+      // Failed validation must never add a source or create a directory.
+      window.alert(String(error?.message || error));
+      reply({ type: "workspace-root-option-add-canceled" });
+    } finally {
+      workspaceRootPickerPending = false;
+    }
   };
   const realMethods = new Set([
     "config/read", "configRequirements/read", "account/read", "getAuthStatus",
@@ -914,6 +967,10 @@
     }
     if (message?.type === "electron-window-focus-request") {
       reportWindowFocus();
+      return;
+    }
+    if (message?.type === "electron-pick-workspace-root-option") {
+      void chooseWorkspaceRoot(message);
       return;
     }
     if (message?.type === "mcp-request") {
@@ -1884,6 +1941,31 @@
               buildNumber: "0",
               buildFlavor: "prod"
             })
+          },
+          // Local projects are persisted by the browser backend in the same
+          // global-state catalog used during HTML bootstrap and refreshes.
+          projects: {
+            createLocal: params => projectRequest("createLocal", params),
+            editLocal: params => projectRequest("editLocal", params),
+            renameLocal: params => projectRequest("renameLocal", params),
+            setProjectOrder: projectIds => projectRequest("setProjectOrder", {
+              projectIds: Array.isArray(projectIds) ? projectIds : projectIds?.projectIds
+            }),
+            setAppearance: params => projectRequest("setAppearance", params),
+            removeLocal: params => projectRequest("removeLocal", params),
+            upsertLocal: params => projectRequest("upsertLocal", {
+              project: params?.project || params
+            }),
+            createOrSelectLocalProjects: sources => projectRequest("createOrSelectLocalProjects", {
+              sources: Array.isArray(sources) ? sources : sources?.sources
+            }),
+            getProjectStorageCapabilities: pathValue => projectRequest(
+              "getProjectStorageCapabilities", { path: pathValue?.path || pathValue }
+            ),
+            createRemote: async () => { throw new Error("Remote projects are unavailable in this browser backend"); },
+            removeRemote: async () => { throw new Error("Remote projects are unavailable in this browser backend"); },
+            upsertRemote: async () => { throw new Error("Remote projects are unavailable in this browser backend"); },
+            renameRemote: async () => { throw new Error("Remote projects are unavailable in this browser backend"); }
           },
           // The official desktop-notifications service resolves this RPC
           // service from the host container, rather than window.electronBridge.

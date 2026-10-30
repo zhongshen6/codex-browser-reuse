@@ -20,6 +20,7 @@ const { createRequestDiagnostics } = require("./request-diagnostics");
 const { requestAdaptations } = require("./request-adaptations");
 const { createProjectlessWorkspaces } = require("./projectless-workspaces");
 const { createThreadProjectState } = require("./thread-project-state");
+const { createLocalProjects } = require("./local-projects");
 const { createExtensionLoader } = require("./extension-loader");
 const { createStaticResponder } = require("./static-responses");
 const { createBackendControlHandler } = require("./backend-control");
@@ -884,6 +885,10 @@ const desktopSettingStore = createDesktopSettings({
 const readDesktopSettings = desktopSettingStore.read;
 const projectlessWorkspaces = createProjectlessWorkspaces({ settings: readDesktopSettings });
 const threadProjectStore = createThreadProjectState({ filePath: globalStatePath });
+const localProjectStore = createLocalProjects({
+  filePath: globalStatePath,
+  defaultWorkspaceRoot: path.join(codexHome, "projects")
+});
 
 function buildProjectState() {
   const state = readGlobalState();
@@ -925,6 +930,14 @@ function buildProjectState() {
 const projectState = buildProjectState();
 const projects = projectState.projects;
 const projectsById = new Map(projects.map((project) => [project.id, project]));
+
+function refreshProjectState() {
+  const next = buildProjectState();
+  projects.splice(0, projects.length, ...next.projects);
+  Object.assign(projectState, next, { projects });
+  projectsById.clear();
+  for (const project of projects) projectsById.set(project.id, project);
+}
 
 function projectIdForThread(thread) {
   if (projectState.projectlessThreadIds.includes(thread?.id)) return null;
@@ -1998,6 +2011,42 @@ const server = http.createServer(async (request, response) => {
         response.writeHead(400, { "content-type": "application/json; charset=utf-8" });
         response.end(JSON.stringify({ error: String(error?.message || error) }));
       });
+    return;
+  }
+  if (url.pathname === "/__bridge/projects" &&
+      (request.method === "GET" || request.method === "POST")) {
+    let body = "";
+    request.on("data", chunk => {
+      body += chunk;
+      if (body.length > 1024 * 1024) request.destroy();
+    });
+    request.on("end", () => {
+      try {
+        if (request.method === "GET") {
+          response.writeHead(200, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store"
+          });
+          response.end(JSON.stringify({ result: localProjectStore.snapshot() }));
+          return;
+        }
+        const payload = JSON.parse(body || "{}");
+        const result = localProjectStore.dispatch(String(payload.method || ""), payload.params || {});
+        refreshProjectState();
+        response.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store"
+        });
+        response.end(JSON.stringify(result));
+      } catch (error) {
+        const status = error.code === "BRIDGE_UNSUPPORTED_PROJECT_METHOD" ? 501 : 400;
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({
+          error: String(error?.message || error),
+          code: error.code || "PROJECT_REQUEST_FAILED"
+        }));
+      }
+    });
     return;
   }
   if (url.pathname === "/__bridge/files" && request.method === "POST") {
