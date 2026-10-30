@@ -18,12 +18,33 @@ test("sidebar performance plugin pauses official animations during scrolling", (
   assert.doesNotMatch(source, /Element\.prototype\.getBoundingClientRect/);
 });
 
+test("sidebar performance plugin includes the verified fade invalidation fix", () => {
+  const source = fs.readFileSync(
+    path.join(project, "extensions", "plugins", "sidebar-performance", "runtime.js"),
+    "utf8"
+  );
+  const style = source.match(/style\.textContent = `([\s\S]*?)`;\s*\/\/ Init/)[1];
+  const properties = [...style.matchAll(/@property\s+(--[\w-]+)\s*\{([^}]+)\}/g)];
+  assert.deepEqual(
+    properties.map(([, name]) => name),
+    [
+      "--sidebar-scroll-footer-fade-distance",
+      "--sidebar-scroll-footer-fade-start",
+      "--sidebar-scroll-mask-image",
+    ]
+  );
+  for (const [, , body] of properties) {
+    assert.match(body, /inherits:\s*false;/);
+  }
+  // The verified fix must not disable the official mask or its animation.
+  assert.doesNotMatch(style, /animation-name\s*:\s*edge-fade/);
+  assert.doesNotMatch(style, /mask-image\s*:/);
+});
+
 test("sidebar performance is independently disabled while Nahida remains opt-in", () => {
   const config = JSON.parse(
     fs.readFileSync(path.join(project, "extensions", "config.json"), "utf8")
   );
-  // The optimizer is currently disabled for a clean ResizeObserver baseline;
-  // the theme remains independently disabled until it is explicitly enabled.
-  assert.equal(config.plugins["sidebar-performance"], false);
+  assert.equal(config.plugins["sidebar-performance"], true);
   assert.equal(config.themes.nahida, false);
 });

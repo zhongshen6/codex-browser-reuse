@@ -12,6 +12,30 @@
   const style = document.createElement('style');
   style.id = styleId;
   style.textContent = `
+    /*
+     * Keep official scroll-mask values local to the mask element. If these
+     * derived values inherit into every row, a viewport-height change forces
+     * a full sidebar style recalculation.
+     */
+    @property --sidebar-scroll-footer-fade-distance {
+      syntax: "<length>";
+      inherits: false;
+      initial-value: 0px;
+    }
+
+    @property --sidebar-scroll-footer-fade-start {
+      syntax: "<length-percentage>";
+      inherits: false;
+      initial-value: 100%;
+    }
+
+    /* Preserve the official gradient without propagating it to descendants. */
+    @property --sidebar-scroll-mask-image {
+      syntax: "*";
+      inherits: false;
+      initial-value: none;
+    }
+
     aside.app-shell-left-panel :is([data-app-action-sidebar-scroll], .vertical-scroll-fade-mask),
     aside.app-shell-left-panel :is([data-app-action-sidebar-scroll], .vertical-scroll-fade-mask) * {
       transition-property: none !important;
