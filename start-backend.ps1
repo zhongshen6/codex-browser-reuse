@@ -71,12 +71,77 @@ $backend = Start-Process -FilePath $node -ArgumentList "`"$serverFile`"" `
     -WorkingDirectory $project -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
 
+$baseUri = "http://127.0.0.1:$Port$basePath"
+$cookieContainer = New-Object System.Net.CookieContainer
+
+function Get-LanCredentials {
+    # Startup checks must use the same credentials as the backend, including
+    # process-only overrides used by service wrappers and test environments.
+    if ($env:CODEX_BROWSER_LAN_PASSWORD) {
+        return @{
+            username = if ($env:CODEX_BROWSER_LAN_USERNAME) {
+                $env:CODEX_BROWSER_LAN_USERNAME
+            } else { 'codex' }
+            password = $env:CODEX_BROWSER_LAN_PASSWORD
+        }
+    }
+    $file = Join-Path $project 'config\lan-auth.json'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "LAN credentials file not found: $file"
+    }
+    $value = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+    if (-not $value.username -or -not $value.password) {
+        throw "LAN credentials file is invalid: $file"
+    }
+    return @{ username = [string]$value.username; password = [string]$value.password }
+}
+
+function Invoke-BackendHttpRequest {
+    param(
+        [Uri]$Uri,
+        [ValidateSet('GET', 'POST')][string]$Method,
+        [System.Net.CookieContainer]$Cookies,
+        [string]$Body = ''
+    )
+    # HttpWebRequest lets the script retain the login cookie while refusing
+    # redirects, so a 303 login response cannot hide an authentication failure.
+    $request = [System.Net.HttpWebRequest]::Create($Uri)
+    $request.Method = $Method
+    $request.AllowAutoRedirect = $false
+    $request.CookieContainer = $Cookies
+    if ($Method -eq 'POST') {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
+        $request.ContentType = 'application/x-www-form-urlencoded'
+        $request.ContentLength = $bytes.Length
+        $stream = $request.GetRequestStream()
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    }
+    try {
+        $response = $request.GetResponse()
+    } catch [System.Net.WebException] {
+        if (-not $_.Exception.Response) { throw }
+        $response = $_.Exception.Response
+    }
+    try {
+        $reader = New-Object IO.StreamReader($response.GetResponseStream())
+        try { $content = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        return [pscustomobject]@{
+            StatusCode = [int]$response.StatusCode
+            Content = $content
+            Location = $response.Headers['Location']
+        }
+    } finally {
+        $response.Dispose()
+    }
+}
+
 $httpReady = $false
 for ($attempt = 0; $attempt -lt 40; $attempt++) {
     Start-Sleep -Milliseconds 500
     if ($backend.HasExited) { break }
     try {
-        $result = Invoke-WebRequest -Uri "http://127.0.0.1:$Port$($basePath)__bridge/events" -TimeoutSec 2
+        $result = Invoke-BackendHttpRequest -Uri ([Uri]($baseUri + '__bridge/lan-login')) `
+            -Method GET -Cookies $cookieContainer
         if ($result.StatusCode -eq 200) {
             $httpReady = $true
             break
@@ -93,11 +158,28 @@ if (-not $httpReady) {
 }
 
 $appServerReady = $false
+try {
+    $credentials = Get-LanCredentials
+    $encodedUser = [Uri]::EscapeDataString($credentials.username)
+    $encodedPassword = [Uri]::EscapeDataString($credentials.password)
+    $loginBody = "username=$encodedUser&password=$encodedPassword&next=%2F"
+    $login = Invoke-BackendHttpRequest -Uri ([Uri]($baseUri + '__bridge/lan-login')) `
+        -Method POST -Cookies $cookieContainer -Body $loginBody
+    if ($login.StatusCode -ne 303) {
+        throw "LAN login failed during startup check with HTTP $($login.StatusCode)."
+    }
+} catch {
+    if (-not $backend.HasExited) { Stop-Process -Id $backend.Id -Force }
+    throw "Backend authentication check failed. $($_.Exception.Message)"
+}
+
 for ($attempt = 0; $attempt -lt 40; $attempt++) {
     Start-Sleep -Milliseconds 500
     try {
-        $status = Invoke-RestMethod -Uri "http://127.0.0.1:$Port$($basePath)__bridge/status" -TimeoutSec 2
-        if ($status.appServer -eq 'running') {
+        $statusResponse = Invoke-BackendHttpRequest -Uri ([Uri]($baseUri + '__bridge/status')) `
+            -Method GET -Cookies $cookieContainer
+        $status = $statusResponse.Content | ConvertFrom-Json
+        if ($statusResponse.StatusCode -eq 200 -and $status.appServer -eq 'running') {
             $appServerReady = $true
             break
         }

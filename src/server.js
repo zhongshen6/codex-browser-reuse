@@ -233,34 +233,17 @@ function emitWorkerEvent(workerId, event) {
   if (workerEvents.length > 500) workerEvents.shift();
 }
 
-function allowedLocalRoots() {
-  return [
-    workspaceRoot,
-    codexHome,
-    // Codex stores generated files and linked attachments under this user-scoped tree.
-    path.join(os.homedir(), "Documents", "Codex"),
-    // Custom roots and saved old roots must remain usable for previews/terminals.
-    projectlessWorkspaces.root(),
-    ...Object.values(projectState.threadWorkspaceRootHints),
-    ...projects.flatMap((project) => project.rootPaths)
-  ].map((value) => {
-    try { return fs.realpathSync(value); } catch { return path.resolve(value); }
-  });
-}
-
-function isClipboardTempPath(candidate) {
-  const tempRoot = path.resolve(os.tmpdir());
-  return path.dirname(candidate).toLowerCase() === tempRoot.toLowerCase() &&
-    /^codex-clipboard-[a-f0-9-]+\.(?:png|jpe?g|gif|webp)$/i.test(path.basename(candidate));
-}
-
 function resolveLocalPath(value, { mustExist = false, allowClipboardImage = false } = {}) {
   if (typeof value !== "string" || !value.trim()) {
     throw new Error("path is required");
   }
   const normalized = /^\/[A-Za-z]:[\\/]/.test(value) ? value.slice(1) : value;
+  // Authentication is the access boundary; still reject relative paths so
+  // callers cannot accidentally depend on the backend process directory.
+  if (!path.isAbsolute(normalized)) {
+    throw new Error("absolute path is required");
+  }
   const candidate = path.resolve(normalized);
-  const roots = allowedLocalRoots();
   const existingAncestor = (() => {
     let current = candidate;
     while (!fs.existsSync(current) && path.dirname(current) !== current) current = path.dirname(current);
@@ -268,10 +251,9 @@ function resolveLocalPath(value, { mustExist = false, allowClipboardImage = fals
   })();
   const resolvedAncestor = fs.realpathSync(existingAncestor);
   const resolved = path.join(resolvedAncestor, path.relative(existingAncestor, candidate));
-  if (!roots.some((rootPath) => isPathWithin(resolved, rootPath)) &&
-      !(allowClipboardImage && isClipboardTempPath(resolved))) {
-    throw new Error("path is outside the browser reuse workspace");
-  }
+  // The legacy clipboard option remains accepted for caller compatibility;
+  // authenticated arbitrary paths use the same canonicalization and checks.
+  void allowClipboardImage;
   if (mustExist && !fs.existsSync(candidate)) {
     throw new Error("path does not exist");
   }

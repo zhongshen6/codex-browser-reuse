@@ -59,6 +59,26 @@ test("machine-level CLI and user state overrides survive relocation", () => {
   }
 });
 
+test("authenticated path resolution accepts arbitrary absolute locations", () => {
+  const start = serverSource.indexOf("function resolveLocalPath(");
+  const end = serverSource.indexOf("function execFileAsync(", start);
+  assert.ok(start >= 0 && end > start, "Path resolver boundary changed");
+  const context = vm.createContext({ fs, path, os });
+  const resolver = vm.runInContext(
+    `${serverSource.slice(start, end)}\nresolveLocalPath`,
+    context
+  );
+  const externalRoot = fs.mkdtempSync(path.join(os.tmpdir(), "codex-arbitrary-path-"));
+  const externalFile = path.join(externalRoot, "outside-workspace.txt");
+  fs.writeFileSync(externalFile, "test");
+  try {
+    assert.equal(resolver(externalFile, { mustExist: true }), fs.realpathSync(externalFile));
+    assert.throws(() => resolver("relative.txt"), /absolute path is required/);
+  } finally {
+    fs.rmSync(externalRoot, { recursive: true, force: true });
+  }
+});
+
 test("packaged renderer and extension assets are contained in the project", () => {
   // Check actual deployment files, not only declarations in the source.
   const state = bootstrap(project);

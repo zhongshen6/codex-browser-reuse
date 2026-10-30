@@ -12,7 +12,7 @@ const FAILURE_WINDOW_MS = 60000;
 const MAX_FAILURES = 20;
 const MAX_ENTRIES = 1024;
 
-// Trust socket addresses, never Host or proxy headers, for the local exemption.
+// Normalize socket addresses for rate limits and server-side peer checks.
 function normalizeAddress(address = "") {
   return address.replace(/^::ffff:/i, "");
 }
@@ -210,8 +210,6 @@ function createLanAccessGuard({ credentialsFile, deployment, env = process.env, 
 
   return async function allowRequest(request, response) {
     const remote = normalizeAddress(request.socket.remoteAddress);
-    const local = normalizeAddress(request.socket.localAddress);
-    const loopback = isLoopback(remote);
     const host = request.headers.host;
     const origin = request.headers.origin;
     const unsafe = !["GET", "HEAD", "OPTIONS"].includes(request.method);
@@ -317,8 +315,9 @@ function createLanAccessGuard({ credentialsFile, deployment, env = process.env, 
       // The mounted page sends this token on every mutating bridge request.
       return finish(response, 403, "Invalid CSRF token.");
     }
-    // Authentication routes above retain their semantics even on exempt localhost.
-    if (loopback || authenticated) return true;
+    // Every application request, including localhost, needs a valid session.
+    // The login page and its stylesheet were handled explicitly above.
+    if (authenticated) return true;
     // Document navigations redirect; APIs and assets receive explicit JSON errors.
     const navigation = ["GET", "HEAD"].includes(request.method) &&
       (request.headers["sec-fetch-mode"] === "navigate" || (request.headers.accept || "").includes("text/html"));

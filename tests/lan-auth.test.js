@@ -248,17 +248,20 @@ test("reverse-proxy host and protocol are accepted while CSRF metadata remains e
   })).status, 403);
 });
 
-test("only actual loopback peers are exempt and localhost native requests remain usable", async t => {
+test("loopback and LAN peers both require a session", async t => {
   const f = await fixture(t);
   for (const address of ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"]) {
     assert.equal(isLoopback(address), true);
     f.socket({ localAddress: "127.0.0.1", remoteAddress: address });
     const result = await f.request("/", { method: "POST", headers: { host: "localhost:4387" } });
-    assert.equal(result.status, 200);
+    assert.equal(result.status, 401);
   }
-  // Connecting to the machine's LAN IP still requires a session, even locally.
+  // Connecting to the machine's LAN IP still requires a session.
   f.socket({ localAddress: "192.168.5.155", remoteAddress: "192.168.5.155" });
   assert.equal((await f.request()).status, 401);
+  const login = await f.login();
+  const cookie = f.cookie(login);
+  assert.equal((await f.request("/", { headers: { cookie } })).status, 200);
 });
 
 test("login redirects reject external URLs, control bytes, and authentication loops", async t => {
@@ -312,9 +315,9 @@ test("real wildcard listener protects LAN access but preserves localhost", async
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const port = server.address().port;
   guard = createLanAccessGuard({ port, credentialsFile: temporaryCredentials(t), env });
-  // Loopback keeps local notification and status callers working without cookies.
+  // The wildcard listener does not create a local authentication bypass.
   const local = await fetch(`http://127.0.0.1:${port}/`);
-  assert.equal(local.status, 200);
+  assert.equal(local.status, 401);
   await local.text();
   const base = `http://${address}:${port}`;
   const denied = await fetch(base + "/");
