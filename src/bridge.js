@@ -641,6 +641,7 @@
     "experimentalFeature/list", "permissionProfile/list", "plugin/list",
     "plugin/installed", "app/list", "skills/list",
     "thread/list", "thread/start", "thread/read", "thread/resume", "thread/fork",
+    "thread/rollback", "thread/stop", "thread/compact/start",
     "thread/delete", "thread/unsubscribe", "thread/attachment/list", "thread/goal/get",
     // Editing the latest user turn reverts it before submitting the replacement.
     "thread/revert",

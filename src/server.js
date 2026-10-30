@@ -1109,6 +1109,13 @@ const appServerParamKeys = {
     "personality", "runtimeWorkspaceRoots", "sandbox", "serviceTier",
     "threadId"
   ]),
+  "thread/fork": new Set([
+    "approvalPolicy", "approvalsReviewer", "baseInstructions", "config",
+    "cwd", "developerInstructions", "ephemeral", "excludeTurns",
+    "historyMode", "lastTurnId", "model", "modelProvider", "path", "permissions",
+    "personality", "runtimeWorkspaceRoots", "sandbox", "serviceTier",
+    "threadId", "threadSource"
+  ]),
   "turn/start": new Set([
     "approvalPolicy", "approvalsReviewer", "clientUserMessageId", "cwd",
     "additionalContext", "collaborationMode", "cyberAccessProgram",
@@ -1165,6 +1172,34 @@ function normalizeSandboxPolicy(value) {
   return value;
 }
 
+function removeLegacyCodexAppConfig(config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    return config;
+  }
+
+  const cleaned = {};
+  for (const [key, value] of Object.entries(config)) {
+    // The renderer can send either flattened TOML keys or a nested table.
+    // Remove only the retired desktop MCP, preserving every other server.
+    if (key === "mcp_servers.codex_app" ||
+        key.startsWith("mcp_servers.codex_app.") ||
+        key === "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app" ||
+        key.startsWith("plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.")) {
+      continue;
+    }
+
+    if (key === "mcp_servers" && value && typeof value === "object" && !Array.isArray(value)) {
+      const servers = { ...value };
+      delete servers.codex_app;
+      cleaned[key] = servers;
+      continue;
+    }
+
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
 function adaptAppServerRequest(request) {
   if (!request || !appServerParamKeys[request.method] || !request.params) {
     return request;
@@ -1178,7 +1213,7 @@ function adaptAppServerRequest(request) {
     }
   }
 
-  if (request.method === "thread/start" || request.method === "thread/resume") {
+  if (["thread/start", "thread/resume", "thread/fork"].includes(request.method)) {
     const sandbox = normalizeSandboxMode(source.sandbox) ||
       normalizeSandboxMode(source.sandboxPolicy);
     if (sandbox) params.sandbox = sandbox;
@@ -1190,10 +1225,14 @@ function adaptAppServerRequest(request) {
       delete params.projectId;
     }
     delete params.sandboxPolicy;
+    if (params.config && typeof params.config === "object") {
+      params.config = removeLegacyCodexAppConfig(params.config);
+    }
     // The local CLI owns provider selection; only remove the desktop provider
     // and host-tool overlay. Keep the renderer's CLI feature flags, especially
     // request_permissions_tool paired with the granular approval policy.
-    if (source.modelProvider === "codex_vscode_copilot") {
+    if (["thread/start", "thread/resume", "thread/fork"].includes(request.method) &&
+        source.modelProvider === "codex_vscode_copilot") {
       delete params.modelProvider;
       if (params.config && typeof params.config === "object") {
         params.config = Object.fromEntries(Object.entries(params.config).filter(([key]) =>
@@ -1220,6 +1259,46 @@ function adaptAppServerRequest(request) {
   return { ...request, params };
 }
 
+function adaptCliCompatibilityRequest(request) {
+  if (!request?.params || typeof request.params !== "object") return request;
+  const params = { ...request.params };
+
+  // Older renderer bundles called the complete turn view "expanded". The
+  // current app-server schema calls the same payload "full". Translate only
+  // this verified enum alias and leave unknown values visible to the CLI.
+  if (request.method === "thread/turns/list" && params.itemsView === "expanded") {
+    params.itemsView = "full";
+  }
+
+  // Some older file-panel callers supplied a file URL instead of a filesystem
+  // path. Convert only local file URLs; remote URLs must remain unsupported.
+  if (["fs/watch", "fs/unwatch"].includes(request.method) &&
+      typeof params.path === "string" && params.path.startsWith("file://")) {
+    const fileUrl = new URL(params.path);
+    if (fileUrl.hostname && fileUrl.hostname !== "localhost") return request;
+    params.path = decodeURIComponent(fileUrl.pathname).replace(/^\/(\w):/, "$1:");
+  }
+
+  return JSON.stringify(params) === JSON.stringify(request.params)
+    ? request
+    : { ...request, params };
+}
+
+function isLegacyMcpTransportError(message) {
+  return typeof message === "string" &&
+    message.includes("invalid transport in `mcp_servers.codex_app`");
+}
+
+function isActiveWriterError(message) {
+  return typeof message === "string" &&
+    message.includes("already has an active writer");
+}
+
+function waitForResumeRetry(delayMs) {
+  // Keep retries asynchronous so other app-server requests can continue.
+  return new Promise(resolve => setTimeout(resolve, delayMs));
+}
+
 async function callAppServer(request, { source = "backend" } = {}) {
   const registration = toolRegistrationLog.begin(request, { source });
   // The renderer normally allocates first. Protect direct/older callers too;
@@ -1239,7 +1318,7 @@ async function callAppServer(request, { source = "backend" } = {}) {
     registration?.failed("initialization-failed");
     throw error;
   });
-  const adaptedRequest = adaptAppServerRequest(request);
+  const adaptedRequest = adaptCliCompatibilityRequest(adaptAppServerRequest(request));
   if (JSON.stringify(adaptedRequest) !== JSON.stringify(request)) {
     events.push({
       at: Date.now(),
@@ -1247,16 +1326,20 @@ async function callAppServer(request, { source = "backend" } = {}) {
       method: request.method,
       removedKeys: Object.keys(request.params || {}).filter(
         (key) => !Object.prototype.hasOwnProperty.call(adaptedRequest.params || {}, key)
+      ),
+      changedKeys: Object.keys(request.params || {}).filter((key) =>
+        Object.prototype.hasOwnProperty.call(adaptedRequest.params || {}, key) &&
+        JSON.stringify(request.params[key]) !== JSON.stringify(adaptedRequest.params[key])
       )
     });
   }
-  return new Promise((resolve, reject) => {
-    const id = String(adaptedRequest.id);
-    pendingRpc.set(id, { resolve, reject, method: adaptedRequest.method });
+  const sendAdaptedRequest = (outboundRequest) => new Promise((resolve, reject) => {
+    const id = String(outboundRequest.id);
+    pendingRpc.set(id, { resolve, reject, method: outboundRequest.method });
     const timer = setTimeout(() => {
       pendingRpc.delete(id);
       registration?.failed("rpc-timeout");
-      reject(new Error(`app-server request timed out: ${adaptedRequest.method}`));
+      reject(new Error(`app-server request timed out: ${outboundRequest.method}`));
     }, 120000);
     const pending = pendingRpc.get(id);
     const originalResolve = pending.resolve;
@@ -1264,16 +1347,15 @@ async function callAppServer(request, { source = "backend" } = {}) {
       clearTimeout(timer);
       registration?.responded(message);
       // This build has no browser container or model browser-control
-      // service, so do not expose desktop browser capabilities from the
-      // installed app-server to the web renderer.
-      if (!message?.error && adaptedRequest.method === "config/read") {
+      // service, so do not expose desktop browser capabilities to the renderer.
+      if (!message?.error && outboundRequest.method === "config/read") {
         const config = message.result?.config;
         if (config && typeof config === "object") {
           config.in_app_browser = false;
           config.browser_use = false;
         }
       }
-      if (!message?.error && adaptedRequest.method === "experimentalFeature/list") {
+      if (!message?.error && outboundRequest.method === "experimentalFeature/list") {
         const data = message.result?.data;
         if (Array.isArray(data)) {
           for (const feature of data) {
@@ -1287,13 +1369,13 @@ async function callAppServer(request, { source = "backend" } = {}) {
         events.push({
           at: Date.now(),
           type: "app-server-response-error",
-          method: adaptedRequest.method,
+          method: outboundRequest.method,
           code: message.error.code,
           text: message.error.message
         });
       }
-      const generated = adaptedRequest.method === "thread/start" &&
-        projectlessWorkspaces.pathsForCwd(adaptedRequest.params?.cwd);
+      const generated = outboundRequest.method === "thread/start" &&
+        projectlessWorkspaces.pathsForCwd(outboundRequest.params?.cwd);
       if (!message?.error && generated && message.result?.thread?.id &&
           !request.params?.projectId) {
         try {
@@ -1302,14 +1384,14 @@ async function callAppServer(request, { source = "backend" } = {}) {
             threadId: message.result.thread.id, projectless: true,
             workspaceRoot: generated.workspaceRoot, outputDirectory: generated.outputDirectory
           }));
-          message = enrichAppServerResponse(adaptedRequest.method, message);
+          message = enrichAppServerResponse(outboundRequest.method, message);
         } catch (error) { reject(error); return; }
       }
       originalResolve(message);
     };
     try {
-      appServer.stdin.write(JSON.stringify(adaptedRequest) + "\n");
-      registration?.submitted(adaptedRequest);
+      appServer.stdin.write(JSON.stringify(outboundRequest) + "\n");
+      registration?.submitted(outboundRequest);
     } catch (error) {
       clearTimeout(timer);
       pendingRpc.delete(id);
@@ -1317,6 +1399,44 @@ async function callAppServer(request, { source = "backend" } = {}) {
       reject(error);
     }
   });
+
+  let response = await sendAdaptedRequest(adaptedRequest);
+  if (adaptedRequest.method !== "thread/resume" || !response?.error) {
+    return response;
+  }
+
+  const errorMessage = response.error.message;
+  if (isLegacyMcpTransportError(errorMessage)) {
+    // A historical thread may retain an invalid desktop MCP table outside
+    // the flattened config keys we can identify. Empty config is the safe
+    // fallback because CLI global config is already the source of truth.
+    const retryRequest = {
+      ...adaptedRequest,
+      id: `${adaptedRequest.id}:legacy-config-retry`,
+      params: { ...adaptedRequest.params, config: {} }
+    };
+    response = await sendAdaptedRequest(retryRequest);
+    return { ...response, id: adaptedRequest.id };
+  }
+
+  if (isActiveWriterError(errorMessage)) {
+    // The fork path can race with the renderer's automatic resume. Give the
+    // existing writer time to finish, then retry the idempotent resume only.
+    for (const delayMs of [150, 400, 800]) {
+      await waitForResumeRetry(delayMs);
+      const retryRequest = {
+        ...adaptedRequest,
+        id: `${adaptedRequest.id}:writer-retry-${delayMs}`
+      };
+      response = await sendAdaptedRequest(retryRequest);
+      if (!response?.error || !isActiveWriterError(response.error.message)) {
+        break;
+      }
+    }
+    return { ...response, id: adaptedRequest.id };
+  }
+
+  return response;
 }
 
 // CLI events own the notification lifecycle, even with no renderer connected.

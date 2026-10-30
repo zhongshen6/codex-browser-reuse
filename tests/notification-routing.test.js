@@ -66,6 +66,80 @@ test("desktop provider cleanup preserves the permission-tool feature", () => {
   assert.equal(result.params.approvalPolicy.granular.request_permissions, true);
 });
 
+test("fork and resume remove only the retired codex_app MCP configuration", () => {
+  for (const method of ["thread/fork", "thread/resume"]) {
+    const request = {
+      id: `${method}-config-test`,
+      method,
+      params: {
+        threadId: "source-thread",
+        lastTurnId: "turn-1",
+        config: {
+          "mcp_servers.codex_app": { transport: "invalid" },
+          "mcp_servers.codex_app.command": "retired",
+          mcp_servers: {
+            codex_app: { transport: "invalid" },
+            execution: { command: "keep" }
+          },
+          "mcp_servers.raw_cdp_browser": { transport: "stdio" },
+          "features.request_permissions_tool": true
+        }
+      }
+    };
+    const result = adapt(request);
+    assert.deepEqual(result.params.config, {
+      mcp_servers: { execution: { command: "keep" } },
+      "mcp_servers.raw_cdp_browser": { transport: "stdio" },
+      "features.request_permissions_tool": true
+    });
+    assert.equal(result.params.lastTurnId, method === "thread/fork" ? "turn-1" : undefined);
+    assert.ok(request.params.config["mcp_servers.codex_app"]);
+  }
+});
+
+test("fork keeps the renderer fields required to create a branch", () => {
+  const result = adapt({
+    id: "fork-fields-test",
+    method: "thread/fork",
+    params: {
+      threadId: "source-thread",
+      lastTurnId: "turn-8",
+      path: project,
+      cwd: project,
+      runtimeWorkspaceRoots: [project],
+      threadSource: "local",
+      model: "gpt-6-sol",
+      developerInstructions: "Use concise replies",
+      excludeTurns: ["turn-0"],
+      ephemeral: false,
+      unexpectedRendererOnlyField: "drop-me"
+    }
+  });
+  assert.equal(result.params.threadId, "source-thread");
+  assert.equal(result.params.lastTurnId, "turn-8");
+  assert.equal(result.params.path, project);
+  assert.equal(result.params.cwd, project);
+  assert.deepEqual(result.params.runtimeWorkspaceRoots, [project]);
+  assert.equal(result.params.unexpectedRendererOnlyField, undefined);
+});
+
+test("resume retry classification is limited to recoverable CLI errors", () => {
+  assert.equal(
+    adapterContext.isLegacyMcpTransportError(
+      "failed to load configuration: invalid transport in `mcp_servers.codex_app`"
+    ),
+    true
+  );
+  assert.equal(
+    adapterContext.isActiveWriterError(
+      "thread abc already has an active writer"
+    ),
+    true
+  );
+  assert.equal(adapterContext.isActiveWriterError("permission denied"), false);
+  assert.equal(adapterContext.isLegacyMcpTransportError("network timeout"), false);
+});
+
 test("local project IDs stay in browser state and are not sent to the CLI", () => {
   const result = adapt({
     id: "local-project-test",
