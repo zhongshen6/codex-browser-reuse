@@ -5,6 +5,8 @@ const { resolveMx } = require("node:dns/promises");
 const HOST_FETCH_REQUESTS = new Set([
   "ensure-directory", "git-origins", "worktree-shell-environment-config",
   "codex-command-keymap-state", "email-domain-mail-provider", "ambient-suggestions",
+  "home-directory",
+  "set-remote-control-connections-enabled", "set-remote-wsl-connections-enabled",
   "projectless-thread-cwd", "projectless-workspace-root",
   "wsl-bash-availability", "third-party-notices"
 ]);
@@ -163,6 +165,17 @@ function createHostFetch({ rpc, resolvePath, execFile, gitAvailable, codexHome,
       case "codex-command-keymap-state": return keymap();
       case "email-domain-mail-provider": return mailProvider(params);
       case "ambient-suggestions": return suggestions(params);
+      // This is a host identity query used for display and path shortening.
+      // It must describe the backend machine, not the browser client.
+      case "home-directory": return { homeDirectory: homeDir };
+      // Remote control is intentionally unavailable in this browser backend.
+      // The official renderer only uses these writes as capability sync and
+      // does not inspect the response, so acknowledge the disabled state
+      // without creating a misleading connection or persisting a fake one.
+      case "set-remote-control-connections-enabled":
+        return { enabled: false, supported: false };
+      case "set-remote-wsl-connections-enabled":
+        return { enabled: false, supported: false };
       case "wsl-bash-availability": return hostCapabilities.wslBashAvailability();
       case "third-party-notices": return hostCapabilities.thirdPartyNotices();
       // Directory allocation is a desktop policy, not a CLI thread/start RPC.

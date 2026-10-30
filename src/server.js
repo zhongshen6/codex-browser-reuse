@@ -770,7 +770,10 @@ async function createTerminalSession(params = {}) {
   }
   const cwd = resolveLocalPath(params.cwd || params.workspaceRoot || workspaceRoot, { mustExist: true });
   const shell = terminalShell(params.shell);
-  const session = { sessionId, cwd, shell: shell.file, buffer: "" };
+  const session = {
+    sessionId, cwd, shell: shell.file, buffer: "",
+    threadId: typeof params.threadId === "string" ? params.threadId : null
+  };
   terminalSessions.set(sessionId, session);
   try {
     const result = await callAppServer({
@@ -1840,6 +1843,25 @@ const server = http.createServer(async (request, response) => {
             case "create":
               value = await createTerminalSession(params);
               break;
+            case "getAvailableShells":
+              value = process.platform === "win32"
+                ? ["powershell", "commandPrompt"]
+                : ["shell"];
+              if (process.platform === "win32" && fs.existsSync(path.join(process.env.ProgramFiles || "", "Git", "bin", "bash.exe"))) {
+                value.push("gitBash");
+              }
+              break;
+            case "getThreadSnapshot": {
+              const threadId = typeof params === "string" ? params : params.threadId;
+              const sessions = [...terminalSessions.values()]
+                .filter(session => !threadId || session.threadId === threadId)
+                .map(session => ({
+                  sessionId: session.sessionId, cwd: session.cwd,
+                  shell: session.shell, buffer: session.buffer
+                }));
+              value = { sessions };
+              break;
+            }
             case "attach":
             case "attachExisting": {
               const session = terminalSessions.get(String(params.sessionId));
@@ -2056,6 +2078,49 @@ const server = http.createServer(async (request, response) => {
       try {
         const payload = JSON.parse(body || "{}");
         const operation = payload.operation || "stat";
+        if (operation === "write") {
+          const target = resolveLocalPath(payload.path);
+          const parent = path.dirname(target);
+          fs.mkdirSync(parent, { recursive: true });
+          if (payload.expectedMtimeMs != null && fs.existsSync(target) &&
+              fs.statSync(target).mtimeMs !== Number(payload.expectedMtimeMs)) {
+            response.writeHead(409, { "content-type": "application/json; charset=utf-8" });
+            response.end(JSON.stringify({ outcome: "conflict", mtimeMs: fs.statSync(target).mtimeMs }));
+            return;
+          }
+          let bytes;
+          if (typeof payload.dataBase64 === "string") bytes = Buffer.from(payload.dataBase64, "base64");
+          else bytes = Buffer.from(String(payload.content ?? payload.text ?? ""), "utf8");
+          if (bytes.length > 40 * 1024 * 1024) throw new Error("file is too large");
+          fs.writeFileSync(target, bytes);
+          response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          response.end(JSON.stringify({
+            path: target, outcome: "saved", mtimeMs: fs.statSync(target).mtimeMs
+          }));
+          return;
+        }
+        if (operation === "temporary-create") {
+          const safeName = path.basename(String(payload.fileName || "attachment")) || "attachment";
+          const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-file-preview-"));
+          const target = path.join(directory, safeName);
+          const bytes = typeof payload.dataBase64 === "string"
+            ? Buffer.from(payload.dataBase64, "base64")
+            : Buffer.from(String(payload.content ?? ""), "utf8");
+          if (bytes.length > 40 * 1024 * 1024) throw new Error("temporary file is too large");
+          fs.writeFileSync(target, bytes, { flag: "wx" });
+          response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          response.end(JSON.stringify({ path: target }));
+          return;
+        }
+        if (operation === "temporary-release") {
+          const target = resolveLocalPath(payload.path, { mustExist: false });
+          if (path.basename(path.dirname(target)).startsWith("codex-file-preview-")) {
+            fs.rmSync(path.dirname(target), { recursive: true, force: true });
+          }
+          response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          response.end(JSON.stringify({ released: true }));
+          return;
+        }
         const target = resolveLocalPath(payload.path, { mustExist: true });
         if (operation === "metadata") {
           // Finish filesystem operations before committing success headers.

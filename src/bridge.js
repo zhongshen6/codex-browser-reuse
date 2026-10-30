@@ -783,6 +783,8 @@
   const hostFetchPaths = [
     "/ensure-directory", "/git-origins", "/worktree-shell-environment-config",
     "/codex-command-keymap-state", "/email-domain-mail-provider", "/ambient-suggestions",
+    "/home-directory",
+    "/set-remote-control-connections-enabled", "/set-remote-wsl-connections-enabled",
     "/projectless-thread-cwd", "/projectless-workspace-root",
     "/wsl-bash-availability", "/third-party-notices"
   ];
@@ -2051,6 +2053,8 @@
             },
             create: (params) => terminalRequest("create", params),
             attach: (params) => terminalRequest("attach", params),
+            getAvailableShells: () => terminalRequest("getAvailableShells"),
+            getThreadSnapshot: (threadId) => terminalRequest("getThreadSnapshot", { threadId }),
             attachExisting: async (params = {}) => {
               const attached = await terminalRequest("attachExisting", params);
               if (attached?.attached) return true;
@@ -2087,7 +2091,41 @@
             async getThumbnailDataUrl({ path: filePath } = {}) {
               const file = await localFileRequest("read", filePath, { representation: "base64" });
               return file.mimeType?.startsWith("image/")
-                ? `data:${file.mimeType};base64,${file.dataBase64}` : null;
+                ? { dataUrl: `data:${file.mimeType};base64,${file.dataBase64}` }
+                : { dataUrl: null };
+            },
+            async write({ path: filePath, blob, text, bytes, expectedMtimeMs } = {}) {
+              let dataBase64;
+              if (blob != null) {
+                const value = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
+                let binary = "";
+                for (let offset = 0; offset < value.length; offset += 8192) {
+                  binary += String.fromCharCode(...value.subarray(offset, offset + 8192));
+                }
+                dataBase64 = btoa(binary);
+              } else if (bytes != null) {
+                const value = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+                let binary = "";
+                for (let offset = 0; offset < value.length; offset += 8192) {
+                  binary += String.fromCharCode(...value.subarray(offset, offset + 8192));
+                }
+                dataBase64 = btoa(binary);
+              }
+              return localFileRequest("write", filePath, { dataBase64, content: text, expectedMtimeMs });
+            },
+            async createTemporaryFile({ bytes, fileName } = {}) {
+              const value = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+              let binary = "";
+              for (let offset = 0; offset < value.length; offset += 8192) {
+                binary += String.fromCharCode(...value.subarray(offset, offset + 8192));
+              }
+              return localFileRequest("temporary-create", fileName, { dataBase64: btoa(binary), fileName });
+            },
+            async releaseTemporaryFile({ path: filePath } = {}) {
+              return localFileRequest("temporary-release", filePath);
+            },
+            async getMetadata({ path: filePath } = {}) {
+              return localFileRequest("metadata", filePath);
             },
           },
           fileAttachments: {

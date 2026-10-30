@@ -103,6 +103,25 @@ test("ambient suggestions read the desktop cache without generating model work",
   assert.ok(requests.every(request => request.method.startsWith("fs/")));
 });
 
+test("home-directory reports the backend user's directory", async () => {
+  const { handle, requests } = fixture({ overrides: { homeDir: "C:\\Users\\backend" } });
+  assert.deepEqual(await handle("home-directory"), {
+    homeDirectory: "C:\\Users\\backend"
+  });
+  assert.deepEqual(requests, []);
+});
+
+test("remote connection toggles acknowledge the intentionally disabled host", async () => {
+  const { handle, requests } = fixture();
+  assert.deepEqual(await handle("set-remote-control-connections-enabled", {
+    enabled: true, oneToOnePairingInAppEnabled: true
+  }), { enabled: false, supported: false });
+  assert.deepEqual(await handle("set-remote-wsl-connections-enabled", { enabled: true }), {
+    enabled: false, supported: false
+  });
+  assert.deepEqual(requests, []);
+});
+
 test("real Git origins and worktree shell config match desktop contracts", async t => {
   try { await execute("git", ["--version"]); }
   catch { t.skip("System Git is optional"); return; }
