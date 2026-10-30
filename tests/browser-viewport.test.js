@@ -63,7 +63,9 @@ test("keyboard close, orientation and very short mobile heights restore correctl
   f.win.dispatchEvent(new Event("resize"));
   f.flush();
   assert.equal(f.properties.get("--codex-browser-viewport-height"), "393px");
-  assert.equal(f.attributes.size, 0);
+  // The mobile scope marker remains active for a touch device in landscape.
+  assert.equal(f.attributes.has("data-codex-mobile-viewport"), true);
+  assert.equal(f.attributes.size, 1);
   const landscapePhone = measureViewport({
     innerWidth: 850, innerHeight: 393, matchMedia: () => ({ matches: true })
   });
@@ -79,7 +81,8 @@ test("pinch zoom uses dynamic CSS fallback without relaying zoom as keyboard hei
   f.win.visualViewport.dispatchEvent(new Event("resize"));
   f.flush();
   assert.equal(f.properties.has("--codex-browser-viewport-height"), false);
-  assert.equal(f.attributes.size, 0);
+  assert.equal(f.attributes.has("data-codex-mobile-viewport"), true);
+  assert.equal(f.attributes.size, 1);
   f.win.visualViewport.scale = 1;
   f.win.visualViewport.height = 740;
   f.win.visualViewport.dispatchEvent(new Event("resize"));
