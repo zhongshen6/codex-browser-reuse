@@ -5,8 +5,9 @@ const os = require("node:os");
 const { spawn, execFile, execFileSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { createDesktopNotifications } = require("./desktop-notifications");
+const { pruneThreadNotifications } = require("./notification-history");
 const { createDesktopSettings } = require("./desktop-settings");
-const { FRONTEND_ROOT, buildContext, transformFrontend } = require("./frontend-assets");
+const { FRONTEND_ROOT, RENDERER_ASSET_TARGETS, buildContext, transformFrontend } = require("./frontend-assets");
 const { PREVIEW_MAX_BYTES, previewMime, fileMetadata, readPreviewFile, previewByteRange } = require("./file-previews");
 const { createQueuedFollowUpSendLockHandler } = require("./queued-follow-up-send-locks");
 const { createLanAccessGuard, isLoopback } = require("./lan-auth");
@@ -24,6 +25,7 @@ const { createLocalProjects } = require("./local-projects");
 const { createExtensionLoader } = require("./extension-loader");
 const { createStaticResponder } = require("./static-responses");
 const { createBackendControlHandler } = require("./backend-control");
+const { createCliReloadController, createCliReloadHandler } = require("./cli-runtime-reload");
 
 // Source files live under src; data and packaged assets belong to the project root.
 const projectRoot = path.resolve(__dirname, "..");
@@ -133,8 +135,7 @@ const staticResponses = createStaticResponder({ projectRoot, deployment, extensi
 const lanCredentialsFile = path.join(projectRoot, "config", "lan-auth.json");
 const allowRequest = createLanAccessGuard({ credentialsFile: lanCredentialsFile, deployment });
 
-const adaptedRouterAssets = new Map();
-const adaptedAttachmentAssets = new Map();
+const adaptedRendererAssets = new Map();
 
 const events = [];
 const notifications = [];
@@ -146,6 +147,8 @@ let serverRequestSequence = 0;
 let rpcReady;
 let appServer;
 let appServerVersion = null;
+// Ignore late output from the worker being unloaded, including old approvals.
+let acceptCliMessages = true;
 const terminalSessions = new Map();
 const workerEvents = [];
 let workerEventSequence = 0;
@@ -998,6 +1001,11 @@ function enrichThread(thread) {
 
 function enrichAppServerResponse(method, message) {
   if (!message?.result) return message;
+  // CLI has committed the new baseline. Old streamed turns are no longer
+  // valid replay data, including for legacy rollback without a revert event.
+  if (!message.error && ["thread/revert", "thread/rollback"].includes(method)) {
+    pruneThreadNotifications(notifications, message.result.thread?.id);
+  }
   // Another browser or the native app may have changed membership since startup.
   Object.assign(projectState, threadProjectStore.read());
   if (Array.isArray(message.result.data) && method === "thread/list") {
@@ -1020,13 +1028,15 @@ function enrichAppServerResponse(method, message) {
 }
 
 function startAppServer() {
-  appServer = spawn(codexExe, ["app-server", "--listen", "stdio://"], {
+  const child = appServer = spawn(codexExe, ["app-server", "--listen", "stdio://"], {
     cwd: workspaceRoot,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
+  acceptCliMessages = true;
   let buffer = "";
-  appServer.stdout.on("data", (chunk) => {
+  child.stdout.on("data", (chunk) => {
+    if (appServer !== child || !acceptCliMessages) return;
     buffer += chunk.toString();
     for (;;) {
       const newline = buffer.indexOf("\n");
@@ -1048,6 +1058,10 @@ function startAppServer() {
           if (serverRequests.length > 100) serverRequests.shift();
         }
       } else if (message.method) {
+        // Also invalidate history reverted by another connected CLI client.
+        if (message.method === "thread/reverted") {
+          pruneThreadNotifications(notifications, message.params?.threadId);
+        }
         desktopNotifier.onEvent(message);
         if (message.method === "process/outputDelta") {
           const { processHandle, deltaBase64 } = message.params || {};
@@ -1074,17 +1088,37 @@ function startAppServer() {
       }
     }
   });
-  appServer.stderr.on("data", (chunk) => {
+  child.stderr.on("data", (chunk) => {
     events.push({ at: Date.now(), type: "app-server-stderr", text: chunk.toString().slice(0, 1000) });
   });
-  appServer.on("exit", (code, signal) => {
+  child.on("exit", (code, signal) => {
     events.push({ at: Date.now(), type: "app-server-exit", code, signal });
-    if (rpcReady) rpcReady = null;
+    if (appServer !== child) return;
+    rpcReady = null;
+    appServerVersion = null;
+    for (const pending of pendingRpc.values()) pending.reject(new Error("CLI worker exited"));
+    pendingRpc.clear();
   });
+  const workerError = error => {
+    if (appServer !== child) return;
+    events.push({ at: Date.now(), type: "app-server-error", text: String(error.message) });
+    for (const pending of pendingRpc.values()) pending.reject(error);
+    pendingRpc.clear();
+  };
+  child.on("error", workerError);
+  child.stdin.on("error", workerError);
   const initializeId = `browser-reuse-init-${Date.now()}`;
   rpcReady = new Promise((resolve, reject) => {
-    pendingRpc.set(initializeId, { resolve, reject, method: "initialize" });
-    appServer.stdin.write(JSON.stringify({
+    // A broken configuration must fail reload visibly rather than leave it busy forever.
+    const timer = setTimeout(() => {
+      pendingRpc.delete(initializeId);
+      reject(new Error("CLI initialization timed out"));
+    }, 30000);
+    pendingRpc.set(initializeId, {
+      resolve: message => { clearTimeout(timer); message.error ? reject(new Error(message.error.message)) : resolve(message); },
+      reject: error => { clearTimeout(timer); reject(error); }, method: "initialize"
+    });
+    child.stdin.write(JSON.stringify({
       id: initializeId,
       method: "initialize",
       params: {
@@ -1104,7 +1138,7 @@ function startAppServer() {
     // the value so renderer capability gates remain accurate.
     appServerVersion = message.result?.userAgent
       ?.match(/(?:^|\/)(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/)?.[1] || null;
-    appServer.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
+    child.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
   });
   return rpcReady;
 }
@@ -1316,6 +1350,8 @@ function waitForResumeRetry(delayMs) {
 }
 
 async function callAppServer(request, { source = "backend" } = {}) {
+  cliRuntimeReload.assertAvailable();
+  const runtimeGeneration = cliRuntimeReload.snapshot().generation;
   const registration = toolRegistrationLog.begin(request, { source });
   // The renderer normally allocates first. Protect direct/older callers too;
   // an omitted cwd must not inherit the app-server's program directory.
@@ -1350,6 +1386,8 @@ async function callAppServer(request, { source = "backend" } = {}) {
     });
   }
   const sendAdaptedRequest = (outboundRequest) => new Promise((resolve, reject) => {
+    // A request awaiting initialization or a resume retry may cross a reload boundary.
+    cliRuntimeReload.assertAvailable(runtimeGeneration);
     const id = String(outboundRequest.id);
     pendingRpc.set(id, { resolve, reject, method: outboundRequest.method });
     const timer = setTimeout(() => {
@@ -1358,6 +1396,7 @@ async function callAppServer(request, { source = "backend" } = {}) {
       reject(new Error(`app-server request timed out: ${outboundRequest.method}`));
     }, 120000);
     const pending = pendingRpc.get(id);
+    pending.reject = error => { clearTimeout(timer); reject(error); };
     const originalResolve = pending.resolve;
     pending.resolve = (message) => {
       clearTimeout(timer);
@@ -1474,6 +1513,7 @@ const desktopNotifier = createDesktopNotifications({
 });
 
 function writeServerResponse(message) {
+  cliRuntimeReload.assertAvailable();
   const pending = pendingServerRequests.get(String(message.id));
   if (!pending) throw new Error("unknown app-server request");
   if (!appServer || appServer.killed || !appServer.stdin.writable) {
@@ -1484,6 +1524,31 @@ function writeServerResponse(message) {
   pendingServerRequests.delete(String(pending.id));
 }
 
+const cliRuntimeReload = createCliReloadController({
+  getProcess: () => appServer,
+  start: startAppServer,
+  reset() {
+    acceptCliMessages = false;
+    // End in-flight HTTP RPCs now; they cannot be replayed against another worker.
+    for (const pending of pendingRpc.values()) pending.reject(new Error("CLI configuration is reloading"));
+    pendingRpc.clear();
+    rpcReady = null;
+    appServerVersion = null;
+    notifications.length = 0;
+    for (const pending of pendingServerRequests.values()) {
+      desktopNotifier.onEvent({ method: "serverRequest/resolved", params: { requestId: pending.id } });
+    }
+    pendingServerRequests.clear();
+    serverRequests.length = 0;
+    for (const sessionId of terminalSessions.keys()) {
+      emitWorkerEvent("terminal", { type: "exit", sessionId, code: 130 });
+    }
+    terminalSessions.clear();
+    handleQueuedFollowUpSendLock.resetRuntime();
+    events.push({ at: Date.now(), type: "cli-configuration-reload" });
+  }
+});
+
 startAppServer().catch((error) => {
   events.push({ at: Date.now(), type: "app-server-init-error", text: String(error) });
 });
@@ -1493,6 +1558,7 @@ const handleQueuedFollowUpSendLock = createQueuedFollowUpSendLockHandler();
 const handleBackendControl = createBackendControlHandler({
   projectRoot, port, codexExe,
   enabled: () => extensionLoader.isEnabled("plugins", "backend-controls"),
+  canControl: () => cliRuntimeReload.snapshot().phase !== "reloading",
   ready: () => Boolean(appServer && !appServer.killed && appServer.exitCode === null && appServerVersion),
   shutdown() {
     // Allow the accepted response to reach the browser before closing all clients.
@@ -1502,6 +1568,11 @@ const handleBackendControl = createBackendControlHandler({
       setTimeout(() => process.exit(0), 500);
     }, 350);
   }
+});
+const handleCliReload = createCliReloadHandler({
+  controller: cliRuntimeReload,
+  enabled: () => extensionLoader.isEnabled("plugins", "reload-configuration"),
+  canReload: () => !handleBackendControl.isPending()
 });
 const server = http.createServer(async (request, response) => {
   // Network and authentication checks must precede every bridge or renderer route.
@@ -1513,6 +1584,18 @@ const server = http.createServer(async (request, response) => {
   url.pathname = internalPath;
   const isLan = !isLoopback(request.socket.remoteAddress);
   if (await handleBackendControl(request, response, url.pathname)) return;
+  if (await handleCliReload(request, response, url.pathname)) return;
+  // A tab can observe reload completion one poll later. Its queued requests
+  // must not restart old work during that gap, even though the new CLI is ready.
+  if (request.method === "POST" && ["/__bridge/rpc", "/__bridge/rpc-response", "/__bridge/worker"].includes(url.pathname)) {
+    try { cliRuntimeReload.assertAvailable(request.headers["x-codex-cli-generation"]); }
+    catch (error) {
+      request.resume();
+      response.writeHead(409, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      response.end(JSON.stringify({ error: error.message, code: error.code }));
+      return;
+    }
+  }
   if (handleQueuedFollowUpSendLock(request, response, url.pathname)) return;
   if (url.pathname.startsWith("/__extensions/")) {
     try {
@@ -1537,6 +1620,7 @@ const server = http.createServer(async (request, response) => {
     response.end(JSON.stringify({
       appServer: appServer && !appServer.killed ? "running" : "stopped",
       appServerVersion,
+      runtime: cliRuntimeReload.snapshot(),
       codexExe,
       workspaceRoot,
       projectlessWorkspaceRoot: projectlessWorkspaces.root(),
@@ -2289,7 +2373,8 @@ const server = http.createServer(async (request, response) => {
     response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
     response.end(JSON.stringify({
       notifications: notifications.filter((entry) => entry.seq > after),
-      cursor: notificationSequence
+      cursor: notificationSequence,
+      runtime: cliRuntimeReload.snapshot()
     }));
     return;
   }
@@ -2446,39 +2531,22 @@ const server = http.createServer(async (request, response) => {
     if (path.extname(file) !== ".html") {
       const headers = {
         "content-type": mime[path.extname(file)] || "application/octet-stream",
-        ...(["app-initial-fc9a33fdda88.js", "app-primary-a7ff54c980af.js"]
-          .includes(path.basename(file)) ? { "cache-control": "no-store" } : {})
+        ...(Object.hasOwn(RENDERER_ASSET_TARGETS, path.basename(file))
+          ? { "cache-control": "no-store" } : {})
       };
       // Prepared bytes already include router, plugin and deployment adaptations.
       if (staticResponses.sendPrebuilt(request, response, file, stat, headers)) return;
-      if (path.basename(file) === "app-initial-fc9a33fdda88.js") {
+      if (Object.hasOwn(RENDERER_ASSET_TARGETS, path.basename(file))) {
         try {
+          // Include the asset name: different lazy modules may share a stamp.
+          // Rebuilds use these same adapters, so compressed and plain bytes agree.
           const enabled = extensionLoader.readConfig().enabled;
-          const cacheKey = `${stat.size}:${stat.mtimeMs}:${JSON.stringify(enabled)}`;
-          let adaptedRouterAsset = adaptedRouterAssets.get(cacheKey);
-          if (!adaptedRouterAsset) {
-            adaptedRouterAsset = transformFrontend(file, fs.readFileSync(file, "utf8"),
-              deployment, buildContext(deployment, extensionLoader));
-            adaptedRouterAssets.set(cacheKey, adaptedRouterAsset);
-          }
-          await staticResponses.sendBuffer(request, response, adaptedRouterAsset,
-            { "content-type": mime[".js"], "cache-control": "no-store" });
-        } catch (routerError) {
-          console.error(routerError);
-          response.writeHead(500); response.end();
-        }
-        return;
-      }
-      if (path.basename(file) === "app-primary-a7ff54c980af.js") {
-        try {
-          // Preserve packaged bundles; attachment adapters share the existing serve-time model.
-          const enabled = extensionLoader.readConfig().enabled;
-          const cacheKey = `${stat.size}:${stat.mtimeMs}:${JSON.stringify(enabled)}`;
-          let source = adaptedAttachmentAssets.get(cacheKey);
+          const cacheKey = `${path.basename(file)}:${stat.size}:${stat.mtimeMs}:${JSON.stringify(enabled)}`;
+          let source = adaptedRendererAssets.get(cacheKey);
           if (!source) {
             source = transformFrontend(file, fs.readFileSync(file, "utf8"),
               deployment, buildContext(deployment, extensionLoader));
-            adaptedAttachmentAssets.set(cacheKey, source);
+            adaptedRendererAssets.set(cacheKey, source);
           }
           await staticResponses.sendBuffer(request, response, source,
             { "content-type": mime[".js"], "cache-control": "no-store" });
@@ -2536,7 +2604,7 @@ const server = http.createServer(async (request, response) => {
       const projectlessRootJson = JSON.stringify(projectlessWorkspaces.root()).replace(/</g, "\\u003c");
       // Core transport loads before extension runtimes, which may wrap its
       // policy hooks but must not replace CLI or filesystem ownership.
-      html = html.replace("</head>", `<script>window.__codexBrowserBasePath=${JSON.stringify(deployment.basePath)};window.__codexBrowserCsrfToken=${JSON.stringify(request.lanCsrfToken || "")};</script><script src="/__bridge/browser-paths.js"></script><script>window.__codexBrowserWorkspaceRoot=${JSON.stringify(workspaceRoot)};window.__codexBrowserCodexHome=${JSON.stringify(codexHome)};window.__codexBrowserProjectlessWorkspaceRoot=${projectlessRootJson};window.__codexBrowserThreadPaths=${threadPathsJson};window.__codexBrowserProjects=${projectJson};window.__codexBrowserSelectedProject=${selectedProjectJson};window.__codexBrowserThreadAssignments=${assignmentJson};window.__codexBrowserProjectlessThreadIds=${projectlessJson};window.__codexBrowserProjectOrder=${projectOrderJson};window.__codexBrowserSidebarProjectThreadOrders=${sidebarOrderJson};window.__codexBrowserDesktopSettings=${desktopSettingsJson};</script>${extensions}<script src="/__bridge/bridge.js"></script></head>`);
+      html = html.replace("</head>", `<script>window.__codexBrowserBasePath=${JSON.stringify(deployment.basePath)};window.__codexBrowserCsrfToken=${JSON.stringify(request.lanCsrfToken || "")};window.__codexBrowserCliGeneration=${JSON.stringify(cliRuntimeReload.snapshot().generation)};</script><script src="/__bridge/browser-paths.js"></script><script>window.__codexBrowserWorkspaceRoot=${JSON.stringify(workspaceRoot)};window.__codexBrowserCodexHome=${JSON.stringify(codexHome)};window.__codexBrowserProjectlessWorkspaceRoot=${projectlessRootJson};window.__codexBrowserThreadPaths=${threadPathsJson};window.__codexBrowserProjects=${projectJson};window.__codexBrowserSelectedProject=${selectedProjectJson};window.__codexBrowserThreadAssignments=${assignmentJson};window.__codexBrowserProjectlessThreadIds=${projectlessJson};window.__codexBrowserProjectOrder=${projectOrderJson};window.__codexBrowserSidebarProjectThreadOrders=${sidebarOrderJson};window.__codexBrowserDesktopSettings=${desktopSettingsJson};</script>${extensions}<script src="/__bridge/bridge.js"></script></head>`);
       // The browser redacts diagnostics before queueing them; the backend
       // applies the same rules again before persisting received telemetry.
       html = html.replace('<script src="/__bridge/bridge.js"></script>',

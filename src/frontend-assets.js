@@ -2,12 +2,21 @@ const path = require("node:path");
 const { adaptCoreRenderer } = require("./core-extension-adapters");
 
 const FRONTEND_ROOT = "runtime/codex-frontend-26.917.9434/webview";
+// Private lazy-loaded conversation modules need the same adaptation path as
+// startup bundles, including precompression and the unbuilt-response fallback.
+const RENDERER_ASSET_TARGETS = {
+  "app-initial-fc9a33fdda88.js": "initial",
+  "app-primary-a7ff54c980af.js": "primary",
+  "local-conversation-thread-d221045ad324.js": "thread",
+  "local-conversation-turn-61877708586c.js": "turn"
+};
 // Limit precompression to large startup assets, rather than every fetched file.
 const BUILD_ASSETS = [
   "app-initial-fc9a33fdda88.js", "app-shared-dc8f183e4945.js",
   "app-primary-a7ff54c980af.js", "app-shared-fa570b9eb9dd.css",
   "app-initial-e8ceb32eb626.css", "app-primary-484df789f2f5.css",
-  "zh-CN-6b83584f4688.js"
+  "zh-CN-6b83584f4688.js",
+  "local-conversation-thread-d221045ad324.js", "local-conversation-turn-61877708586c.js"
 ];
 // These modules determine served bytes; changes invalidate prepared output.
 const BUILD_INPUTS = [
@@ -15,11 +24,12 @@ const BUILD_INPUTS = [
   "src/renderer-panel-adapter.js", "src/renderer-file-adapter.js",
   "src/renderer-attachment-adapter.js", "src/renderer-automation-adapter.js",
   "src/renderer-agent-import-adapter.js", "src/deployment.js",
+  "src/renderer-message-edit-adapter.js",
   "tools/build-frontend.js"
 ];
 const CORE_SWITCHES = [
   "disable-automations", "disable-agent-import", "right-panel",
-  "file-previews", "browser-attachments"
+  "file-previews", "browser-attachments", "message-history-edit"
 ];
 
 // Take one configuration snapshot so all private adapters use the same switches.
@@ -47,9 +57,12 @@ function transformFrontend(filename, source, deployment, context) {
   const name = path.basename(filename);
   // Use the same adapters for manual builds and the plain-response fallback.
   const loader = { isEnabled: (group, id) => group === "plugins" && context.enabled[id] === true };
-  if (name === BUILD_ASSETS[0]) source = adaptCoreRenderer(loader, "initial", adaptBrowserRouter(source));
-  if (name === BUILD_ASSETS[2]) source = adaptCoreRenderer(loader, "primary", source);
+  if (name === BUILD_ASSETS[0]) source = adaptBrowserRouter(source);
+  const target = RENDERER_ASSET_TARGETS[name];
+  if (target) source = adaptCoreRenderer(loader, target, source);
   return deployment.rewriteResources(source);
 }
 
-module.exports = { FRONTEND_ROOT, BUILD_ASSETS, BUILD_INPUTS, buildContext, transformFrontend };
+module.exports = {
+  FRONTEND_ROOT, RENDERER_ASSET_TARGETS, BUILD_ASSETS, BUILD_INPUTS, buildContext, transformFrontend
+};

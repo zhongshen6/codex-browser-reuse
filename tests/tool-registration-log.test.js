@@ -157,6 +157,10 @@ test("production RPC forwarding records browser source and actual adapted CLI pa
   const context = vm.createContext({
     workspaceRoot: project, projectsById: new Map(), events: [],
     rpcReady: Promise.resolve(), pendingRpc: pending, toolRegistrationLog: f.logger,
+    // Keep the production runtime-generation guard while mocking only the CLI pipe.
+    cliRuntimeReload: require("../src/cli-runtime-reload").createCliReloadController({
+      getProcess: () => null, start: async () => {}, reset() {}
+    }),
     // The allocator/storage are host boundaries, not part of tool-catalog logging.
     projectlessWorkspaces: {
       allocate: async () => generated,

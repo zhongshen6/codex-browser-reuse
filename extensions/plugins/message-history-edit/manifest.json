@@ -1,0 +1,7 @@
+{
+  "id": "message-history-edit",
+  "group": "plugins",
+  "order": 65,
+  "defaultEnabled": true,
+  "coreAdapter": true
+}

@@ -9,7 +9,9 @@
     "disable-agent-import": true,
     "right-panel": true,
     "browser-attachments": true,
-    "backend-controls": true
+    "message-history-edit": true,
+    "backend-controls": true,
+    "reload-configuration": true
   },
   "themes": {
     "nahida": false

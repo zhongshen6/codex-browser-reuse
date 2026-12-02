@@ -61,7 +61,7 @@ async function buildFrontend(projectRoot, { assetNames = BUILD_ASSETS, transform
     throw new Error("Frontend configuration changed during build");
   }
   const manifest = { format: 1, context, inputs, assets };
-  // Replacing this small index publishes all seven resources as one build.
+  // Replacing this small index publishes every prepared resource as one build.
   const temporary = path.join(output, `manifest.${randomUUID()}.tmp`);
   fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2) + "\n");
   fs.renameSync(temporary, path.join(output, "manifest.json"));

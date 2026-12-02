@@ -1,0 +1,20 @@
+/* Dimensions come from the official toolbar. Only the runtime state is new. */
+[data-cli-reload] { flex-shrink: 0; }
+[data-cli-reload][aria-busy="true"] { opacity: .5; cursor: wait; }
+.browser-cli-reload-status {
+  position: fixed;
+  z-index: 100;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  padding: 10px 16px;
+  border: 1px solid var(--color-border-primary-outline);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 12%);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.browser-cli-reload-status[hidden] { display: none; }

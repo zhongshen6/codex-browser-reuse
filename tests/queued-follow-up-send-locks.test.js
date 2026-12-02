@@ -13,6 +13,21 @@ const project = path.resolve(__dirname, "..");
 const payload = (lockId = "owner-a", messageId = "message-a", conversationId = "thread-a") =>
   ({ conversationId, messageId, lockId });
 
+test("CLI reload releases canceled leases without forgetting successful sends", () => {
+  const locks = new QueuedFollowUpSendLocks();
+  const handler = createQueuedFollowUpSendLockHandler(locks);
+  locks.tryAcquireStartTurn("thread-a");
+  locks.tryAcquire(payload());
+  locks.release({ ...payload(), sent: true });
+  locks.tryAcquire(payload("owner-b", "message-b"));
+  handler.resetRuntime();
+  // A stopped send must not block fresh work for the remainder of the old lease.
+  assert.equal(locks.tryAcquireStartTurn("thread-a"), true);
+  assert.equal(locks.tryAcquire(payload("owner-c", "message-b")), true);
+  locks.release({ ...payload("owner-c", "message-b"), sent: false });
+  assert.equal(locks.tryAcquire(payload("owner-c", "message-a")), false);
+});
+
 test("migrated lock behavior matches the pinned official main-process class", () => {
   // Use the actual packaged implementation as an oracle, not a rewritten fixture.
   const source = fs.readFileSync(path.join(project,

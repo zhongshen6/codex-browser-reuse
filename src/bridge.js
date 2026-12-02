@@ -31,6 +31,7 @@
         !["GET", "HEAD", "OPTIONS"].includes(method)) {
       const headers = new Headers(options.headers || (request instanceof Request ? request.headers : undefined));
       headers.set("x-codex-csrf", window.__codexBrowserCsrfToken || "");
+      if (window.__codexBrowserCliGeneration) headers.set("x-codex-cli-generation", window.__codexBrowserCliGeneration);
       options = { ...options, headers };
     }
     return nativeFetch(request, options);
@@ -846,6 +847,8 @@
       const response = await fetch(`/__bridge/notifications?after=${notificationCursor}`, { cache: "no-store" });
       const payload = await response.json();
       notificationCursor = payload.cursor || notificationCursor;
+      // Reuse notification polling to coordinate runtime-only plugins across tabs.
+      if (payload.runtime) window.dispatchEvent(new CustomEvent("codex:cli-runtime-state", { detail: payload.runtime }));
       for (const entry of payload.notifications || []) {
         recordThreadProject(entry.message?.params?.thread);
         reply({ type: "mcp-notification", hostId: "local", ...entry.message });

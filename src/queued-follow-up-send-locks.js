@@ -77,7 +77,7 @@ function validatePayload(payload, operation) {
 
 function createQueuedFollowUpSendLockHandler(locks = new QueuedFollowUpSendLocks()) {
   // One handler instance is shared by the loopback and LAN HTTP listeners.
-  return function handleSendLock(request, response, pathname) {
+  const handler = function handleSendLock(request, response, pathname) {
     if (!pathname.startsWith(ENDPOINT)) return false;
     const send = (status, body) => {
       response.writeHead(status, {
@@ -124,6 +124,9 @@ function createQueuedFollowUpSendLockHandler(locks = new QueuedFollowUpSendLocks
     });
     return true;
   };
+  // Worker replacement cancels active sends, while successful-send deduplication survives.
+  handler.resetRuntime = () => { locks.startingTurns.clear(); locks.activeLocks.clear(); };
+  return handler;
 }
 
 module.exports = { QueuedFollowUpSendLocks, createQueuedFollowUpSendLockHandler };

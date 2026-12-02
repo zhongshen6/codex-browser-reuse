@@ -3,6 +3,9 @@ const { adaptFilePreviews } = require("./renderer-file-adapter");
 const { adaptAttachmentInitial, adaptAttachmentPrimary } = require("./renderer-attachment-adapter");
 const { adaptAutomationRenderer } = require("./renderer-automation-adapter");
 const { adaptAgentImportRenderer } = require("./renderer-agent-import-adapter");
+const {
+  adaptMessageEditInitial, adaptMessageEditThread, adaptMessageEditTurn
+} = require("./renderer-message-edit-adapter");
 
 // These are the deliberately small set of source-level hooks that ordinary
 // runtime plugins cannot replace because they need private renderer closures.
@@ -11,6 +14,13 @@ const adapters = [
   { group: "plugins", id: "disable-agent-import", initial: adaptAgentImportRenderer },
   { group: "plugins", id: "right-panel", initial: adaptRightPanel },
   { group: "plugins", id: "file-previews", initial: adaptFilePreviews },
+  {
+    group: "plugins",
+    id: "message-history-edit",
+    initial: adaptMessageEditInitial,
+    thread: adaptMessageEditThread,
+    turn: adaptMessageEditTurn
+  },
   {
     group: "plugins",
     id: "browser-attachments",

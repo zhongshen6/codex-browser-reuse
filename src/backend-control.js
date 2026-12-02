@@ -81,6 +81,7 @@ async function runRestartWorker({
 
 function createBackendControlHandler({
   projectRoot, port, codexExe, shutdown, enabled = () => true, ready = () => true,
+  canControl = () => true,
   backendPid = process.pid, platform = process.platform, launchRestart = startRestartWorker
 }) {
   const instanceId = randomUUID();
@@ -92,7 +93,7 @@ function createBackendControlHandler({
     });
     response.end(JSON.stringify(data));
   }
-  return async function handleBackendControl(request, response, pathname) {
+  const handler = async function handleBackendControl(request, response, pathname) {
     if (!pathname.startsWith(CONTROL_ROOT)) return false;
     if (!enabled()) { send(response, 404, { error: "BACKEND_CONTROLS_DISABLED" }); return true; }
     const action = pathname.slice(CONTROL_ROOT.length);
@@ -116,7 +117,7 @@ function createBackendControlHandler({
       send(response, 403, { error: "INVALID_CONTROL_REQUEST" }); return true;
     }
     if (platform !== "win32") { send(response, 501, { error: "WINDOWS_REQUIRED" }); return true; }
-    if (pendingAction) { send(response, 409, { error: "BACKEND_CONTROL_PENDING" }); return true; }
+    if (pendingAction || !canControl()) { send(response, 409, { error: "BACKEND_CONTROL_PENDING" }); return true; }
     request.resume();
     pendingAction = action;
     try {
@@ -133,6 +134,9 @@ function createBackendControlHandler({
     }
     return true;
   };
+  // Share the lifecycle lock with CLI-only reload without another HTTP round trip.
+  handler.isPending = () => pendingAction !== null;
+  return handler;
 }
 
 if (require.main === module) {

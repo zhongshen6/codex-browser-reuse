@@ -269,7 +269,8 @@ codex-browser-reuse/
     "browser-attachments": true,
     "file-previews": true,
     "right-panel": true,
-    "backend-controls": true
+    "backend-controls": true,
+    "reload-configuration": true
   },
   "themes": {
     "nahida": false
@@ -294,6 +295,12 @@ codex-browser-reuse/
 停止后只能在后端电脑上运行启动脚本恢复服务。重启结果写入
 `logs/backend-control.log`。首次安装这项功能需要重启后端；之后可通过插件开关
 关闭入口及对应接口。不修改官方前端资源，不接受浏览器传入的程序或命令。
+
+`reload-configuration` 在侧栏顶栏的前进按钮右侧添加刷新图标。点击后停止并卸载
+此后端管理的全部会话，复用 CLI 启动流程读取当前配置、模型目录和 MCP 代码。
+网页后端继续运行，各设备页面回到首页，用户重新打开会话时恢复历史；聊天记录
+不会删除。首次安装需要重启后端。实现和恢复规则见
+[配置重载说明](docs/configuration-reload.md)。
 
 附件控件、移动端视口、右侧栏策略、侧栏触摸和侧栏性能都已经作为独立包管理。
 附件上传、文件预览、右侧栏内部状态和自动化查询的官方 bundle 适配仍保留在
