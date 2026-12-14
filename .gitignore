@@ -17,6 +17,9 @@
 # Temporary verification captures are not application assets.
 /*.png
 /tests/*.png
+# Browser profiles contain private session data. Keep local experiment backups out too.
+/runtime/edge-window-resize-profile*/
+/history/performance/thread-user-message-navigation-rail-app-original.js
 *.log
 # Ignore regenerated Python bytecode from local development tools.
 __pycache__/

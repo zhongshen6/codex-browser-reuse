@@ -1,0 +1,2 @@
+export const __rspack_esm_ids=[429893];export const __webpack_modules__={NUWk(n,e,r){r.d(e,{},{GS:async function(){return(await r.e(618757).then(r.bind(r,"YKlu"))).RecommendedOwnerSetup},J_:async function(...n){return(await r.e(584723).then(r.bind(r,"yrnq"))).measureInvitationSeatSnapshot(...n)},loadOwnerOnboardingFlow:async function(){throw Error("Workspace owner onboarding requires a browser session")},yF:function(){return r.e(389166).then(r.bind(r,"cS0a"))}})}};
+//# sourceMappingURL=429893.03a175b969.js.map
