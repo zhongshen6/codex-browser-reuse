@@ -40,3 +40,177 @@ html[data-codex-mobile-viewport][data-browser-compact-height] [class~="group/hom
 html[data-codex-mobile-viewport][data-browser-very-short-height] [class~="group/home-composer-layout"] > [class~="items-end"][class~="justify-center"] {
   display: none;
 }
+
+/* Preserve the renderer's own controls, selected tabs and scroll containers.
+   The mobile layout changes only where the corresponding panes are painted. */
+@media (max-width: 767px), (pointer: coarse) and (max-width: 1024px) {
+  /* The desktop shell reserves window-control space even on phones.
+     Keep the built-in minimum padding and respect the display cutout. */
+  [data-app-shell-titlebar]:has([data-app-shell-sidebar-trigger]) {
+    --spacing-token-safe-header-left: env(safe-area-inset-left, 0px);
+  }
+
+  /* History is the paired control group next to the sidebar trigger.
+     Hide its wrapper as well so it leaves no gap before New Chat. */
+  [data-app-shell-header-slot="start"] .inline-flex > div:has([data-app-shell-sidebar-trigger])
+    + div:has(> [data-control-group] > button + button),
+  [data-app-shell-sidebar-open="false"] [data-cli-reload] {
+    display: none;
+  }
+
+  [data-app-shell-workspace]:has([data-app-shell-sidebar-trigger], [data-settings-nav-scroll-container]) > aside.app-shell-left-panel {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    z-index: 45;
+    /* The desktop shell forces a transparent sidebar over its window material. */
+    background-color: var(--color-surface, Canvas) !important;
+  }
+  [data-app-shell-workspace] > .absolute:has(+ aside.app-shell-left-panel) {
+    inset-inline-start: 0 !important;
+  }
+
+  [data-app-shell-workspace] > aside.app-shell-left-panel [role="separator"][aria-orientation="vertical"],
+  aside[data-app-shell-focus-area="right-panel"] > div > [role="separator"] {
+    display: none;
+  }
+
+  /* The drawer uses the original trigger so opening it never changes chat width. */
+  [data-app-shell-sidebar-open="true"]:has([data-app-shell-sidebar-trigger]) {
+    & aside.app-shell-left-panel {
+      width: min(320px, 85%) !important;
+    }
+    & [data-app-shell-workspace]::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: 44;
+      background: rgb(0 0 0 / 28%);
+      touch-action: none;
+    }
+    & [data-app-shell-titlebar] {
+      z-index: 46;
+      width: min(320px, 85%);
+    }
+    & [data-app-shell-titlebar] > :not([data-app-shell-header-slot="start"]) {
+      visibility: hidden;
+    }
+    & [data-app-shell-header-slot="start"] {
+      width: 100% !important;
+    }
+  }
+
+  aside.app-shell-left-panel > div > div:has(> #app-shell-sidebar) {
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+
+  /* Settings has a permanent sidebar without a toggle. Put the existing
+     return action and scrollable section links above the detail view. */
+  [data-app-shell-workspace]:has([data-settings-nav-scroll-container]) {
+    flex-direction: column;
+    & > aside.app-shell-left-panel {
+      position: relative;
+      width: 100% !important;
+      height: auto;
+      flex: none;
+      padding-top: 0 !important;
+      border-bottom: 1px solid var(--color-border);
+    }
+    & #app-shell-sidebar {
+      height: auto;
+      contain: none;
+    }
+    & nav div:has(> button[role="link"]):has(+ [data-settings-nav-scroll-container]) {
+      flex-direction: row;
+      align-items: center;
+      padding-block: 4px;
+      & > button {
+        width: auto;
+        margin-bottom: 0;
+        flex: none;
+      }
+      & > div {
+        flex: 1;
+        min-width: 0;
+      }
+    }
+    & [data-settings-nav-scroll-container] {
+      flex: none;
+      display: flex;
+      flex-direction: row;
+      overflow: auto hidden;
+      gap: 4px;
+      scrollbar-width: none;
+      overscroll-behavior-x: contain;
+      mask-image: none;
+    }
+    & [data-settings-nav-scroll-container] > div,
+    & [data-settings-nav-scroll-container] [data-appearance] {
+      display: flex;
+      flex-flow: row nowrap;
+      flex: none;
+      gap: 4px;
+    }
+    & [data-settings-nav-scroll-container] [class~="group/nav-section-title"] {
+      display: none;
+    }
+    & [data-settings-nav-scroll-container] button {
+      flex: none;
+      width: auto;
+      min-height: 36px;
+      white-space: nowrap;
+    }
+    & nav button .text-fade-truncate {
+      mask-image: none;
+    }
+    & main[data-app-shell-main-surface] {
+      margin-top: 0;
+    }
+  }
+
+  /* Make the split pane fill the workspace without opting into the desktop
+     floating composer. The original tab strip and close button stay mounted. */
+  [data-app-shell-active-page="true"]:has([data-app-shell-workspace-layout="split"] + aside[data-app-shell-focus-area="right-panel"]) {
+    & [data-app-shell-workspace-layout="split"] {
+      visibility: hidden;
+    }
+    & [data-app-shell-workspace-layout="split"] + aside[data-app-shell-focus-area="right-panel"] {
+      position: absolute;
+      inset: 0;
+      width: 100% !important;
+    }
+    & aside[data-app-shell-focus-area="right-panel"] > div > .overflow-hidden > .absolute[style*="width"] {
+      width: 100% !important;
+    }
+    & [data-app-shell-titlebar] [data-app-shell-main-titlebar],
+    & [data-app-shell-titlebar] [data-app-shell-header-slot="start"]:not(:has([data-app-shell-sidebar-trigger][aria-expanded="true"])),
+    & [data-app-shell-workspace-layout-toggle="right-panel"] {
+      display: none;
+    }
+    & [data-app-shell-titlebar] > div:has(> [data-app-shell-focus-area="right-panel"]) {
+      clip-path: none !important;
+    }
+    & [data-app-shell-titlebar] > div > div[data-app-shell-focus-area="right-panel"] {
+      width: 100% !important;
+      & > .absolute {
+        width: 100% !important;
+      }
+    }
+    & [data-app-shell-header-slot="end"] {
+      width: auto !important;
+    }
+  }
+
+  /* File and review trees have a separate show/hide action in the pane header. */
+  [data-app-shell-pane-content-viewport] .border-l:has(> [role="separator"][aria-orientation="vertical"]) {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    background: var(--color-surface);
+    width: min(400px, 100%) !important;
+    max-width: 100% !important;
+    z-index: 1;
+    & > [role="separator"] { display: none; }
+  }
+}

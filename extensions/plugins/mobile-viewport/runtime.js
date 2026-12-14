@@ -1,6 +1,23 @@
 (() => {
   const heightProperty = "--codex-browser-viewport-height";
 
+  // Use the renderer's toggle so the sidebar state and accessibility labels
+  // always agree. The scrim is a pseudo-element of the workspace itself.
+  function dismissDrawer(event) {
+    const target = event.target;
+    const workspace = target.closest?.("[data-app-shell-workspace]");
+    if (!workspace || !workspace.matches("[data-app-shell-sidebar-open=true] [data-app-shell-workspace]")) return;
+    const scrim = target === workspace;
+    const destination = target.closest("nav [data-thread-title-trigger] button, nav [data-sidebar-destination], " +
+      "nav [data-codex-tab-conversation-drop-target] > button");
+    if (!scrim && !destination) return;
+    if (!window.matchMedia("(max-width: 767px), (pointer: coarse) and (max-width: 1024px)").matches) return;
+    const trigger = workspace.querySelector('[data-app-shell-sidebar-trigger][aria-expanded="true"]');
+    if (trigger) requestAnimationFrame(() => {
+      if (trigger.isConnected && trigger.getAttribute("aria-expanded") === "true") trigger.click();
+    });
+  }
+
   // Desktop windows do not need the mobile viewport synchronization path.
   // Keeping this gate cheap avoids a root-height write on every desktop resize.
   function isCompactDevice(win) {
@@ -64,6 +81,7 @@
       if (frame === null) frame = win.requestAnimationFrame(update);
     };
     const addDetailedListeners = () => {
+      doc.addEventListener?.("click", dismissDrawer, true);
       const listeners = [
         [win, "resize"], [win, "pageshow"],
         [win.visualViewport, "resize"], [win.visualViewport, "scroll"]
@@ -75,6 +93,7 @@
     };
 
     const removeDetailedListeners = () => {
+      doc.removeEventListener?.("click", dismissDrawer, true);
       for (const [target, event] of detailedListeners.splice(0)) {
         target.removeEventListener(event, schedule);
       }
