@@ -4,5 +4,6 @@
   "order": 40,
   "defaultEnabled": true,
   "runtime": "runtime.js",
+  "style": "style.css",
   "coreAdapter": true
 }

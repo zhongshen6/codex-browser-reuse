@@ -6,12 +6,21 @@
 
 本项目不是 Codex++ 用户脚本，也不需要官方 Codex App 同时运行。
 
+当前前端来自 Windows Codex 安装包 `26.1120.6357.0`。完整导出放在
+`runtime/codex-frontend-26.1120.6357.0/webview/`。升级时保留原始导出，
+应用插件从 `extensions/` 加载。新版必须在模块初始化前应用的宿主连接和
+路由补丁集中在 `src/renderer-current-adapter.js`。
+
 ## 静态资源传输
 
-构建时先应用浏览器适配，再为固定的七个主要前端资源生成原文、gzip 和
-Brotli 文件，存入 `runtime/frontend-build/`。范围为三个主要 JS、三个主要
-CSS 和简体中文包。其他资源、桥接及插件脚本、聊天与 CLI 事件、文件预览和
-下载不压缩。官方资源文件不变，现有浏览器 `Cache-Control` 策略不变。
+构建器递归扫描官方 `assets/` 中的 JS、MJS 和 CSS，应用浏览器适配后逐个生成
+原文、gzip 和 Brotli 11 文件，存入 `runtime/frontend-build/`。首次启动或
+压缩等级变化时需等待全量构建。正常重启检查并复用已有产物。桥接及插件脚本、聊天与 CLI 事件、
+文件预览和下载不参与预压缩。
+
+入口 HTML 每次重新获取。构建器根据源文件、适配器和部署配置计算静态资源版本，
+入口和按需加载的模块使用同一版本路径。浏览器可以长期缓存匹配版本的资源，
+新版本会自动换地址。消息类型保留在浏览器本地，实际请求诊断继续批量上报。
 
 后端每次启动时检查源文件大小、修改时间、相关适配代码、插件开关及根路径。
 匹配则直接复用，缺失或不匹配则在开始监听前自动重新构建。无需前端版本号，
@@ -185,7 +194,7 @@ projectlessWorkspaceRoot = 'D:\CodexTasks'
 - `src/` 的运行模块、`tools/` 的辅助工具、`tests/` 的测试、
   `docs/` 的说明及 `config/server.json` 配置模板。
 - `extensions/` 下的插件、纳西妲主题脚本、CSS、SVG 和贴纸。
-- `runtime/codex-frontend-26.917.9434/webview/` 的完整官方前端资源。
+- `runtime/codex-frontend-26.1120.6357.0/webview/` 的完整官方前端资源。
 - `runtime/node/node.exe`、`runtime/node/LICENSE` 和 `runtime/dependencies.json`。
 - `node_modules/smol-toml/` 的完整运行包和许可证。
 - `package.json`、`package-lock.json`、`.gitignore` 和本 README。
@@ -236,7 +245,7 @@ codex-browser-reuse/
     test.ps1
   docs/testing/
   extensions/
-  runtime/codex-frontend-26.917.9434/webview/
+  runtime/codex-frontend-26.1120.6357.0/webview/
   runtime/node/node.exe
   runtime/node/LICENSE
   runtime/dependencies.json

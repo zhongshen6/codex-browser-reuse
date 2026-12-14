@@ -4,5 +4,6 @@
   "order": 60,
   "defaultEnabled": true,
   "runtime": "runtime.js",
-  "style": "style.css"
+  "style": "style.css",
+  "assets": ["refresh.svg", "power.svg"]
 }

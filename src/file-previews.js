@@ -40,11 +40,14 @@ function textSample(bytes) {
   }
 }
 
-function fileMetadata(target, contentSampleByteLimit = 4096) {
+function fileMetadata(target, contentSampleByteLimit = 4096, {
+  sampleContent = true, contentSampleMaxFileBytes
+} = {}) {
   const stat = fs.statSync(target);
   const mimeType = previewMime[path.extname(target).toLowerCase()] || "application/octet-stream";
   let contentKind = null;
-  if (stat.isFile()) {
+  if (stat.isFile() && sampleContent &&
+      (contentSampleMaxFileBytes == null || stat.size <= contentSampleMaxFileBytes)) {
     const kind = mimeType.split("/")[0];
     if (["image", "audio", "video"].includes(kind)) contentKind = kind;
     else if (mimeType === "application/pdf") contentKind = "pdf";
@@ -60,7 +63,8 @@ function fileMetadata(target, contentSampleByteLimit = 4096) {
     }
   }
   return { isFile: stat.isFile(), isDirectory: stat.isDirectory(), contentKind,
-    mimeType, mtimeMs: stat.mtimeMs, sizeBytes: stat.size };
+    mimeType, createdAtMs: stat.birthtimeMs > 0 ? stat.birthtimeMs : null,
+    mtimeMs: stat.mtimeMs, sizeBytes: stat.size };
 }
 
 function readPreviewFile(target, { representation = "text", maxBytes } = {}) {

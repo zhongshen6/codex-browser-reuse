@@ -137,6 +137,9 @@ test("HTTP invalid requests fail explicitly without acquiring a lease", async t 
 });
 
 const bridgeSource = fs.readFileSync(path.join(project, "src", "bridge.js"), "utf8");
+const requestStart = bridgeSource.indexOf("  async function requestQueuedSendLock(");
+const requestEnd = bridgeSource.indexOf("  let threadAssignments", requestStart);
+const lockTransport = bridgeSource.slice(requestStart, requestEnd);
 const routeStart = bridgeSource.indexOf('      if (url.endsWith("/queued-follow-up-send-lock-acquire")');
 const routeEnd = bridgeSource.indexOf("      // Both desktop pin operations", routeStart);
 assert.ok(routeStart >= 0 && routeEnd > routeStart, "Bridge send lock branch changed");
@@ -145,7 +148,7 @@ function dispatch(operation, value, fetcher) {
   // Exercise the production browser branch in isolation and preserve its response id.
   return new Promise((resolve, reject) => {
     try {
-      vm.runInNewContext(`(function () { ${bridgeSource.slice(routeStart, routeEnd)} })()`, {
+      vm.runInNewContext(`${lockTransport}\n(function () { ${bridgeSource.slice(routeStart, routeEnd)} })()`, {
         url: `/queued-follow-up-send-lock-${operation}`,
         message: { requestId: "browser-request", body: JSON.stringify(value) },
         fetch: fetcher, reply: resolve
@@ -181,6 +184,40 @@ test("browser transport reports old backend or network failure instead of silent
     assert.equal(response.responseType, "error");
     assert.ok(JSON.parse(response.bodyJsonString).error);
   }
+});
+
+test("current renderer queue services preserve drafts and use the same send lease", async t => {
+  const f = await fixture(t);
+  const start = bridgeSource.indexOf("            queuedFollowUps: {");
+  const end = bridgeSource.indexOf("            // The current renderer reads account", start);
+  const storageStart = bridgeSource.indexOf("  function readPersistedGlobalState(");
+  const storageEnd = bridgeSource.indexOf("  for (const [key, value]", storageStart);
+  const writeStart = bridgeSource.indexOf("  function writeBrowserGlobalState(");
+  let persisted = JSON.stringify({ appearance: "dark" });
+  const services = () => vm.runInNewContext([
+    bridgeSource.slice(storageStart, storageEnd),
+    bridgeSource.slice(writeStart, requestEnd),
+    `({ ${bridgeSource.slice(start, end)} writeBrowserGlobalState })`
+  ].join("\n"), {
+    globalState: new Map(), authoritativeGlobalStateKeys: new Set(),
+    queuedFollowUpsKey: "queued-follow-ups", browserGlobalStateStorageKey: "browser-state",
+    localStorage: { getItem: () => persisted, setItem: (_, value) => { persisted = value; } },
+    fetch: (route, options) => fetch(f.base + route, options)
+  });
+
+  // A second tab reads a fresh queue and cannot erase it by changing a preference.
+  const first = services();
+  const second = services();
+  assert.equal(JSON.stringify(await first.queuedFollowUps.read()), '{"state":{}}');
+  const state = { thread: [{ id: "queued-message", text: "example" }] };
+  await first.queuedFollowUps.write(state);
+  second.writeBrowserGlobalState("unrelated", true);
+  assert.deepEqual(JSON.parse(JSON.stringify(await second.queuedFollowUps.read())), { state });
+  assert.equal(JSON.parse(persisted).appearance, "dark");
+  assert.equal((await first.queuedSendLocks.acquire(payload())).acquired, true);
+  assert.equal((await second.queuedSendLocks.acquire({ ...payload(), lockId: "other" })).acquired, false);
+  await first.queuedSendLocks.release({ ...payload(), sent: false });
+  assert.equal((await second.queuedSendLocks.acquire({ ...payload(), lockId: "other" })).acquired, true);
 });
 
 test("production lock adapter runs after the network and authentication guard", () => {

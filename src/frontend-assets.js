@@ -1,7 +1,13 @@
+const fs = require("node:fs");
 const path = require("node:path");
 const { adaptCoreRenderer } = require("./core-extension-adapters");
+const { adaptCurrentRenderer } = require("./renderer-current-adapter");
 
 const FRONTEND_ROOT = "runtime/codex-frontend-26.917.9434/webview";
+const NEXT_FRONTEND_ROOT = "runtime/codex-frontend-26.1120.6357.0/webview";
+// The previous renderer remains available for rollback during migration.
+const NEXT_FRONTEND = process.env.CODEX_BROWSER_NEXT_FRONTEND !== "0";
+const PACKAGED_FRONTEND_ROOT = NEXT_FRONTEND ? NEXT_FRONTEND_ROOT : FRONTEND_ROOT;
 // Private lazy-loaded conversation modules need the same adaptation path as
 // startup bundles, including precompression and the unbuilt-response fallback.
 const RENDERER_ASSET_TARGETS = {
@@ -10,7 +16,7 @@ const RENDERER_ASSET_TARGETS = {
   "local-conversation-thread-d221045ad324.js": "thread",
   "local-conversation-turn-61877708586c.js": "turn"
 };
-// Limit precompression to large startup assets, rather than every fetched file.
+// Pinned legacy entries are also used by the legacy adapter fixtures.
 const BUILD_ASSETS = [
   "app-initial-fc9a33fdda88.js", "app-shared-dc8f183e4945.js",
   "app-primary-a7ff54c980af.js", "app-shared-fa570b9eb9dd.css",
@@ -63,6 +69,36 @@ function transformFrontend(filename, source, deployment, context) {
   return deployment.rewriteResources(source);
 }
 
+// Discover nested lazy chunks on every build, including new renderer exports.
+function rendererAssets(projectRoot, root) {
+  const directory = path.join(projectRoot, root, "assets");
+  return fs.readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && /\.(?:m?js|css)$/i.test(entry.name))
+    .map(entry => path.relative(directory, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"))
+    .sort();
+}
+
+function versionedDeployment(deployment, version) {
+  if (!version) return deployment;
+  const assetBasePath = `${deployment.basePath}__v/${version}/`;
+  // Only renderer resources use the version prefix. API and navigation paths
+  // must still use the configured application mount.
+  return { ...deployment, assetBasePath, rewriteResources(source) {
+    return deployment.rewriteResources(source.replace(/(["'`(])\/assets\//g,
+      (_, delimiter) => `${delimiter}${assetBasePath}assets/`));
+  } };
+}
+
+const activeFrontendBuild = NEXT_FRONTEND ? {
+  root: NEXT_FRONTEND_ROOT,
+  directory: "runtime/frontend-build/current-static",
+  inputs: ["src/frontend-assets.js", "src/renderer-current-adapter.js",
+    "src/deployment.js", "tools/build-frontend.js"],
+  discover: rendererAssets,
+  transform: adaptCurrentRenderer
+} : { root: FRONTEND_ROOT, discover: rendererAssets, directory: "runtime/frontend-build/legacy-static" };
+
 module.exports = {
+  NEXT_FRONTEND, PACKAGED_FRONTEND_ROOT, activeFrontendBuild, rendererAssets, versionedDeployment,
   FRONTEND_ROOT, RENDERER_ASSET_TARGETS, BUILD_ASSETS, BUILD_INPUTS, buildContext, transformFrontend
 };

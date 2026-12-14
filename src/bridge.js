@@ -34,7 +34,8 @@
       if (window.__codexBrowserCliGeneration) headers.set("x-codex-cli-generation", window.__codexBrowserCliGeneration);
       options = { ...options, headers };
     }
-    return nativeFetch(request, options);
+    const send = () => nativeFetch(request, options);
+    return window.__codexFrontendAudit?.watchFetch(request, method, send) ?? send();
   };
   // One transport owns both bridge and official renderer requests, without recursion.
   window.fetch = fetch;
@@ -105,6 +106,8 @@
     entry = { ...entry, traceId: `browser-${Date.now()}-${++telemetrySequence}`, startedAt: Date.now() };
     if (id != null) pendingTelemetry.set(telemetryRequestKey(kind, id), entry);
     queueBridgeTelemetry({ ...entry, outcome: "received" });
+    window.__codexFrontendAudit?.record("bridge", entry.key, "received",
+      { traceId: entry.traceId, channel: kind, category: entry.category });
   };
   const finishBridgeRequest = (kind, id, outcome, status, error) => {
     const key = telemetryRequestKey(kind, id);
@@ -113,6 +116,10 @@
     pendingTelemetry.delete(key);
     queueBridgeTelemetry({ ...entry, outcome, status, error,
       durationMs: Date.now() - entry.startedAt, fields: undefined });
+    const audit = window.__codexFrontendAudit;
+    const details = { traceId: entry.traceId, channel: kind, category: entry.category, status };
+    if (outcome === "error") audit?.reportError("bridge", entry.key, error, details);
+    else audit?.record("bridge", entry.key, "returned", details);
   };
   const bridgeTraceHeaders = (kind, id) => ({
     "content-type": "application/json",
@@ -200,72 +207,189 @@
     "sidebar-project-thread-orders"
   ]);
   const browserGlobalStateStorageKey = "codex-browser-global-state";
+  const queuedFollowUpsKey = "queued-follow-ups";
   const persistedAtomStorageKey = "codex-browser-persisted-atoms";
-  let persistedAtoms = {};
-  try {
-    const stored = JSON.parse(localStorage.getItem(persistedAtomStorageKey) || "{}");
-    if (stored && typeof stored === "object" && !Array.isArray(stored)) {
-      persistedAtoms = stored;
+  const knownRecordAtoms = [
+    "composer-prompt-drafts-v2", "composer-retained-documents-v1",
+    "composer-response-annotation-drafts-v1", "mcp-global-entrypoints-v3",
+    "new-task-project-by-computer", "new-task-execution-by-account-project",
+    "thread-user-activity-times-v1", "recent-workspace-files-v3"
+  ];
+  const recordUpdateFields = new Set([
+    "entries", "legacyStorageKey", "timestampField", "minNumericValue", "maxEntries", "maxBytes"
+  ]);
+  const isAtomRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const readPersistedAtoms = (serialized = localStorage.getItem(persistedAtomStorageKey)) => {
+    try {
+      const stored = JSON.parse(serialized || "{}");
+      if (!isAtomRecord(stored)) return {};
+      // Repair old bridge snapshots that kept an update envelope as the atom value.
+      for (const key of knownRecordAtoms) {
+        const update = stored[key];
+        if (!isAtomRecord(update?.entries) || !Object.keys(update).every(field => recordUpdateFields.has(field))) continue;
+        if (!Object.values(update.entries).every(change => change === null ||
+          (isAtomRecord(change) && (Object.hasOwn(change, "value") || Object.hasOwn(change, "delete"))))) continue;
+        delete stored[key];
+        stored[key] = applyPersistedAtomRecord(stored, key, update);
+      }
+      return stored;
+    } catch {}
+    return {};
+  };
+  const equalAtomValues = (first, second) => {
+    if (first === second) return true;
+    if (!first || !second || typeof first !== "object" || typeof second !== "object" ||
+        Array.isArray(first) !== Array.isArray(second)) return false;
+    const keys = Object.keys(first);
+    return keys.length === Object.keys(second).length &&
+      keys.every(key => Object.hasOwn(second, key) && equalAtomValues(first[key], second[key]));
+  };
+  function applyPersistedAtomRecord(atoms, key, update) {
+    // The renderer sends keyed changes for drafts and other shared records.
+    const existing = atoms[key] ?? (typeof update.legacyStorageKey === "string" ? atoms[update.legacyStorageKey] : undefined);
+    const next = Object.assign(Object.create(null), isAtomRecord(existing) ? existing : {});
+    const timestamp = entry => {
+      const value = entry?.[update.timestampField];
+      return typeof value === "number" ? value : 0;
+    };
+    for (const [id, change] of Object.entries(update.entries)) {
+      if (change?.expectedValue !== undefined && !equalAtomValues(next[id], change.expectedValue)) continue;
+      if (change == null || Object.hasOwn(change, "delete")) {
+        delete next[id];
+        continue;
+      }
+      if (change.createOnly && Object.hasOwn(next, id)) continue;
+      const guard = change.deleteIfRecordEntryMatches;
+      if (guard && isAtomRecord(atoms[guard.recordKey]) &&
+          Object.hasOwn(atoms[guard.recordKey], guard.entryKey) &&
+          equalAtomValues(atoms[guard.recordKey][guard.entryKey], guard.expectedValue)) {
+        delete next[id];
+        continue;
+      }
+      if (update.timestampField != null && timestamp(next[id]) > timestamp(change.value)) continue;
+      if (change.updateOnly && !Object.hasOwn(next, id)) continue;
+      // Replacement entries count as newest when the record is size-limited.
+      if (!change.updateOnly) delete next[id];
+      next[id] = change.value;
     }
-  } catch {}
-  const savePersistedAtoms = () => {
-    localStorage.setItem(persistedAtomStorageKey, JSON.stringify(persistedAtoms));
+    if (update.minNumericValue != null) {
+      for (const [id, value] of Object.entries(next)) {
+        if (typeof value === "number" && value < update.minNumericValue) delete next[id];
+      }
+    }
+    if (update.maxEntries != null) {
+      const keys = Object.keys(next);
+      if (update.timestampField != null) keys.sort((a, b) => timestamp(next[a]) - timestamp(next[b]));
+      for (const id of keys.slice(0, Math.max(0, keys.length - update.maxEntries))) delete next[id];
+    }
+    if (update.maxBytes != null) {
+      const encoder = new TextEncoder();
+      let bytes = 2;
+      for (const [id, value] of Object.entries(next).reverse()) {
+        const entryBytes = encoder.encode(JSON.stringify({ [id]: value })).byteLength - 2;
+        const total = bytes + entryBytes + Number(bytes > 2 && entryBytes > 0);
+        if (total > update.maxBytes) delete next[id];
+        else bytes = total;
+      }
+    }
+    return next;
+  }
+  const savePersistedAtom = (key, value, atoms = readPersistedAtoms()) => {
+    // Merge with the latest snapshot so a tab writing one atom preserves others.
+    if (value === undefined) delete atoms[key];
+    else Object.defineProperty(atoms, key, { value, enumerable: true, configurable: true, writable: true });
+    localStorage.setItem(persistedAtomStorageKey, JSON.stringify(atoms));
+  };
+  function updatePersistedAtom(message) {
+    const { key, value, deleted, recordUpdate } = message;
+    if (typeof key !== "string" || !key) return;
+    const atoms = readPersistedAtoms();
+    if (isAtomRecord(recordUpdate?.entries)) {
+      savePersistedAtom(key, applyPersistedAtomRecord(atoms, key, recordUpdate), atoms);
+      return;
+    }
+    savePersistedAtom(key, deleted ? undefined : value, atoms);
+  }
+  const usesCurrentRenderer = !!document.querySelector('meta[name="codex-primary-runtime-preload"]');
+  // Browser sign-in and workspace bootstrap cover projectless setup for this host.
+  const browserOnboardingDefaults = usesCurrentRenderer
+    ? { "electron:onboarding-projectless-completed": true } : {};
+  const executionSystemInfo = {
+    platform: "win32",
+    osVersion: "10.0.0",
+    osRelease: "10.0.0",
+    isSystemBackdropSupported: false,
+    isVsCodeRunningInsideWsl: false,
+    isCodexRunningInsideWsl: false,
+    windowsAccountType: null
   };
   const unreadThreadStateKey = "unread-thread-ids-by-host-v1";
   // Keep the same host-to-thread-list shape as the official renderer so an
   // already unread conversation remains unread across browser reloads.
-  let unreadThreadIdsByHost = {};
-  if (persistedAtoms[unreadThreadStateKey] &&
-      typeof persistedAtoms[unreadThreadStateKey] === "object" &&
-      !Array.isArray(persistedAtoms[unreadThreadStateKey])) {
-    unreadThreadIdsByHost = Object.fromEntries(
-      Object.entries(persistedAtoms[unreadThreadStateKey]).map(([hostId, ids]) => [
+  const readUnreadThreadState = atoms => {
+    const state = atoms[unreadThreadStateKey];
+    if (!state || typeof state !== "object" || Array.isArray(state)) return {};
+    return Object.fromEntries(
+      Object.entries(state).map(([hostId, ids]) => [
         hostId,
         Array.isArray(ids) ? ids.filter(id => typeof id === "string") : []
       ])
     );
-  }
-  const saveUnreadThreadState = () => {
-    persistedAtoms[unreadThreadStateKey] = unreadThreadIdsByHost;
-    savePersistedAtoms();
+  };
+  let publishClientEvent;
+  const publishUnread = params => {
+    if (publishClientEvent) publishClientEvent("thread-read-state-changed", params);
+    else notify("thread-read-state-changed", params);
   };
   const setThreadUnread = (hostId, threadId, hasUnreadTurn) => {
     if (!threadId) return false;
+    const atoms = readPersistedAtoms();
+    const unreadThreadIdsByHost = readUnreadThreadState(atoms);
     const key = typeof hostId === "string" && hostId ? hostId : "local";
-    const current = unreadThreadIdsByHost[key] || [];
-    const next = hasUnreadTurn
-      ? [...new Set([...current, threadId])]
-      : current.filter(id => id !== threadId);
-    if (next.length === current.length && next.every((id, index) => id === current[index])) {
-      return false;
-    }
-    unreadThreadIdsByHost = { ...unreadThreadIdsByHost, [key]: next };
-    saveUnreadThreadState();
+    const current = new Set(Object.hasOwn(unreadThreadIdsByHost, key) ? unreadThreadIdsByHost[key] : []);
+    if (current.has(threadId) === hasUnreadTurn) return false;
+    if (hasUnreadTurn) current.add(threadId);
+    else current.delete(threadId);
+    savePersistedAtom(unreadThreadStateKey, { ...unreadThreadIdsByHost, [key]: [...current] }, atoms);
     return true;
   };
   const clearThreadUnread = (hostId, threadId) => {
     if (!setThreadUnread(hostId, threadId, false)) return;
-    // The renderer subscribes to this notification to update the visible
-    // sidebar immediately, while the persisted atom handles later reloads.
-    notify("thread-read-state-changed", {
+    publishUnread({
       hostId: hostId || "local",
       conversationId: threadId,
       hasUnreadTurn: false
     });
   };
-  try {
-    const persisted = JSON.parse(localStorage.getItem(browserGlobalStateStorageKey) || "{}");
-    for (const [key, value] of Object.entries(persisted)) {
-      if (!authoritativeGlobalStateKeys.has(key)) globalState.set(key, value);
+  window.addEventListener("storage", event => {
+    if (event.key !== persistedAtomStorageKey && event.key !== null) return;
+    const previous = readUnreadThreadState(readPersistedAtoms(event.oldValue));
+    const current = readUnreadThreadState(readPersistedAtoms(event.newValue));
+    // Deliver only transitions. The receiving renderer updates its own atom.
+    for (const hostId of new Set([...Object.keys(previous), ...Object.keys(current)])) {
+      const before = new Set(Object.hasOwn(previous, hostId) ? previous[hostId] : []);
+      const after = new Set(Object.hasOwn(current, hostId) ? current[hostId] : []);
+      for (const conversationId of before) {
+        if (!after.has(conversationId)) publishUnread({ hostId, conversationId, hasUnreadTurn: false });
+      }
+      for (const conversationId of after) {
+        if (!before.has(conversationId)) publishUnread({ hostId, conversationId, hasUnreadTurn: true });
+      }
     }
-  } catch {}
-  const persistBrowserGlobalState = () => {
-    const persisted = {};
-    for (const [key, value] of globalState) {
-      if (!authoritativeGlobalStateKeys.has(key)) persisted[key] = value;
-    }
-    localStorage.setItem(browserGlobalStateStorageKey, JSON.stringify(persisted));
-  };
+  });
+  function readPersistedGlobalState(serialized) {
+    try { return JSON.parse(serialized || "{}") || {}; } catch { return {}; }
+  }
+  function readQueuedFollowUps() {
+    // The renderer takes a browser-wide lock before each read-modify-write.
+    // Read the backing store so that a second tab sees the previous write.
+    return readPersistedGlobalState(localStorage.getItem(browserGlobalStateStorageKey))[queuedFollowUpsKey] ?? {};
+  }
+  for (const [key, value] of Object.entries(
+    readPersistedGlobalState(localStorage.getItem(browserGlobalStateStorageKey))
+  )) {
+    if (!authoritativeGlobalStateKeys.has(key)) globalState.set(key, value);
+  }
   const appearanceStorageKey = "codex-browser-appearance-settings";
   let browserAppearance = {};
   try {
@@ -473,6 +597,31 @@
     localStorage.setItem(appearanceStorageKey, JSON.stringify(browserAppearance));
     applyBrowserAppearance();
   };
+  function writeBrowserGlobalState(key, value) {
+    if (!authoritativeGlobalStateKeys.has(key)) {
+      // Persist only this change so a stale tab cannot overwrite another tab's queue.
+      const persisted = readPersistedGlobalState(localStorage.getItem(browserGlobalStateStorageKey));
+      localStorage.setItem(browserGlobalStateStorageKey, JSON.stringify({ ...persisted, [key]: value }));
+    }
+    globalState.set(key, value);
+    if (key === "appearance-settings" && value && typeof value === "object") {
+      browserAppearance = { ...browserAppearance, ...value };
+      saveBrowserAppearance();
+    }
+    if (["uiFontSize", "chatFontSize", "codeFontSize"].includes(key)) {
+      browserAppearance = { ...browserAppearance, [key]: value };
+      saveBrowserAppearance();
+    }
+    return { success: true };
+  }
+  async function requestQueuedSendLock(operation, body) {
+    const response = await fetch(`/__bridge/queued-follow-up-send-lock/${operation}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body
+    });
+    return { response, result: await response.json() };
+  }
   let threadAssignments = { ...injectedAssignments };
   let projectlessThreadIds = new Set(injectedProjectlessThreadIds);
   const threadProjectStateKeys = {
@@ -509,7 +658,24 @@
     globalState.set("local-projects", { ...projectState });
     globalState.set("project-order", snapshot.projectOrder || projects.map(project => project.id));
     globalState.set("selected-project", snapshot.selectedProject || null);
+    globalState.set("project-appearances", snapshot.projectAppearances || {});
+    globalState.set("pinned-project-ids", snapshot.pinnedProjectIds || []);
   };
+  let pendingProjectSnapshot;
+  function readProjectSnapshot() {
+    // The renderer often loads all catalog and presentation fields together.
+    if (!pendingProjectSnapshot) {
+      const read = fetch("/__bridge/projects").then(async response => {
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error || "Project read failed");
+        return payload.result;
+      }).finally(() => {
+        if (pendingProjectSnapshot === read) pendingProjectSnapshot = undefined;
+      });
+      pendingProjectSnapshot = read;
+    }
+    return pendingProjectSnapshot;
+  }
   const projectRequest = async (method, params = {}) => {
     const response = await fetch("/__bridge/projects", {
       method: "POST",
@@ -518,13 +684,17 @@
     });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "project request failed");
+    // A read begun before a write cannot satisfy the renderer's next refetch.
+    pendingProjectSnapshot = undefined;
     applyProjectSnapshot(payload.snapshot);
     return payload.result;
   };
   const assignmentForProject = (projectId) => projectId == null
     ? null
     : { projectKind: "local", projectId };
+  const threadWorkingDirectories = new Map();
   const recordThreadProject = (thread) => {
+    if (thread?.id && thread.cwd) threadWorkingDirectories.set(thread.id, thread.cwd);
     if (!thread?.id || projectlessThreadIds.has(thread.id)) return;
     const projectId = thread.projectId ||
       threadAssignments[thread.id]?.projectId;
@@ -542,6 +712,16 @@
   const pendingMcpRequests = new Map();
   const reply = (message) => {
     if (message?.type === "mcp-response") {
+      const request = pendingTelemetry.get(telemetryRequestKey("mcp-request", message.message?.id));
+      const audit = window.__codexFrontendAudit;
+      if (audit && request) {
+        const result = message.message;
+        if (result?.error) {
+          audit.reportError("cli", request.key, result.error, { traceId: request.traceId });
+        } else {
+          audit.record("cli", request.key, "returned", { traceId: request.traceId, result: audit.shape(result?.result) });
+        }
+      }
       finishBridgeRequest(
         "mcp-request", message.message?.id,
         message.message?.error ? "error" : "success", undefined, message.message?.error
@@ -600,9 +780,9 @@
     history[method](null, "", path);
   };
   window.addEventListener("popstate", () => {
-    window.__codexBrowserNavigate?.(
-      `${paths.internalPath(location.pathname)}${location.search}${location.hash}`
-    );
+    const path = `${paths.internalPath(location.pathname)}${location.search}${location.hash}`;
+    if (usesCurrentRenderer) reply({ type: "navigate-to-route", path, replace: true });
+    else window.__codexBrowserNavigate?.(path);
   });
   const terminalRequest = async (method, params = {}) => {
     const response = await fetch("/__bridge/worker", {
@@ -624,9 +804,29 @@
       body: JSON.stringify({ operation, path: filePath, ...options })
     });
     const payload = await response.json();
+    if (response.status === 409 && operation === "save-text" && payload.outcome === "conflict") {
+      return payload;
+    }
     if (!response.ok) throw new Error(payload.error || "local file request failed");
     return payload;
   };
+  async function requestDesktopSettings(values) {
+    const saving = values !== undefined;
+    const response = await fetch("/__bridge/settings", {
+      method: saving ? "POST" : "GET",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      ...(saving ? { body: JSON.stringify(values) } : {})
+    });
+    const settings = await response.json();
+    if (response.ok && settings && typeof settings === "object") {
+      // Remove reset values before applying the settings to this page.
+      for (const key of Object.keys(desktopSettings)) delete desktopSettings[key];
+      Object.assign(desktopSettings, settings);
+      applyBrowserAppearance();
+    }
+    return { response, settings };
+  }
   const rewriteLocalImages = (root = document) => {
     const images = root instanceof HTMLImageElement ? [root] : root.querySelectorAll?.("img") || [];
     for (const image of images) {
@@ -689,7 +889,7 @@
     // These account methods are implemented by the local app-server. Keep
     // their official response payloads intact instead of synthesizing plan
     // or quota values in the browser host.
-    "account/rateLimits/read", "account/usage/read",
+    "account/rateLimits/read", "account/usage/read", "account/gatewayOAuth/read",
     "account/workspaceMessages/read", "getConversationSummary",
     "model/list", "collaborationMode/list", "mcpServerStatus/list",
     "experimentalFeature/list", "permissionProfile/list", "plugin/list",
@@ -717,7 +917,7 @@
     "thread/goal/set", "thread/goal/clear",
     "thread/queue/add", "thread/queue/list", "thread/queue/update",
     "thread/queue/delete", "thread/queue/reorder", "thread/queue/start",
-    "thread/metadata/update", "thread/attachment/add",
+    "thread/metadata/update", "thread/readState/update", "thread/attachment/add",
     "thread/attachment/remove", "thread/section/move",
     "thread/settings/update", "thread/memoryMode/set",
     "thread/search", "thread/searchOccurrences", "thread/inject_items",
@@ -767,7 +967,8 @@
     "externalAgentConfig/detect", "externalAgentConfig/import",
     "externalAgentConfig/import/recordHistory",
     "externalAgentConfig/import/readHistories", "gitDiffToRemote",
-    "modelProvider/capabilities/read", "review/start",
+    "modelProvider/capabilities/read", "modelProvider/config/write",
+    "modelProvider/default/set", "modelProvider/list", "review/start",
     "experimentalFeature/enablement/set",
     "windowsSandbox/setupStart", "windowsSandbox/readiness",
     "remoteControl/enable", "remoteControl/disable",
@@ -777,12 +978,12 @@
   ]);
   const exampleFetchPaths = [
     "/account-info", "/os-info", "/is-copilot-api-available",
-    "/codex-home", "/workspace-root-options",
+    "/codex-home",
     "/locale-info"
   ];
   // Verified desktop-host contracts; all other requests keep explicit errors.
   const hostFetchPaths = [
-    "/ensure-directory", "/git-origins", "/worktree-shell-environment-config",
+    "/ensure-directory", "/paths-exist", "/git-origins", "/workspace-root-options", "/worktree-shell-environment-config",
     "/codex-command-keymap-state", "/email-domain-mail-provider", "/ambient-suggestions",
     "/home-directory",
     "/set-remote-control-connections-enabled", "/set-remote-wsl-connections-enabled",
@@ -800,7 +1001,6 @@
     }
     if (pathName.endsWith("/codex-agents-md") ||
         pathName.endsWith("/codex-agents-md-save") ||
-        pathName.endsWith("/paths-exist") ||
         pathName.endsWith("/developer-instructions") ||
         pathName.endsWith("/workspace-directory-entries") ||
         pathName.endsWith("/read-file-metadata") ||
@@ -814,6 +1014,7 @@
         pathName.endsWith("/get-setting") ||
         pathName.endsWith("/get-settings") ||
         pathName.endsWith("/set-thread-pinned") ||
+        pathName.endsWith("/set-pinned-threads-order") ||
         pathName.endsWith("/list-pinned-threads") ||
         pathName.endsWith("/queued-follow-up-send-lock-acquire") ||
         pathName.endsWith("/queued-follow-up-send-lock-release") ||
@@ -929,14 +1130,20 @@
     // backend. The response keeps the renderer promise finite and explicit.
     const policy = window.__codexBrowserExtensionPolicy?.beforeBridgeMessage?.(message);
     if (policy?.blocked) {
+      // Heartbeats carry state updates and expect no reply when automation is disabled.
+      const droppedHeartbeat = policy.reason === "automations-disabled" &&
+        message?.type === "heartbeat-automation-thread-state-changed";
       queueBridgeTelemetry({
         kind: message?.type || "unknown",
         key: policy.reason || "extension-blocked",
         category: "extension-policy",
-        outcome: "error",
-        status: 410,
+        outcome: droppedHeartbeat ? "blocked" : "error",
+        status: droppedHeartbeat ? undefined : 410,
         fields: policy.fields
       });
+      if (droppedHeartbeat) {
+        window.__codexFrontendAudit?.record("policy", message.type, "blocked");
+      }
       if (message?.type === "fetch" && message.requestId != null) {
         reply({
           type: "fetch-response",
@@ -1033,10 +1240,19 @@
         params: message.request?.params || {},
         hostId: message.hostId || "local"
       });
+      // A relative watcher needs the thread's cwd. Keep this hint outside the
+      // CLI payload so it only applies to the browser's own request.
+      let watchRoot;
+      if (message.request.method === "fs/watch" && (!message.hostId || message.hostId === "local")) {
+        const id = paths.internalPath(location.pathname)?.match(/^\/local\/([^/]+)/)?.[1];
+        const roots = projectState[globalState.get("selected-project")?.projectId]?.rootPaths;
+        watchRoot = id ? threadWorkingDirectories.get(id) || globalState.get("thread-workspace-root-hints")?.[id]
+          : roots?.length === 1 ? roots[0] : undefined;
+      }
       fetch("/__bridge/rpc", {
         method: "POST",
         headers: bridgeTraceHeaders("mcp-request", message.request?.id),
-        body: JSON.stringify(message),
+        body: JSON.stringify(watchRoot ? { ...message, watchRoot } : message),
       }).then(async (response) => {
         const payload = await response.json();
         if (payload.message) {
@@ -1081,29 +1297,18 @@
       }
       return;
     }
-    fetch("/__bridge/message", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ type: message?.type }),
-    }).catch(() => {});
-    if (message?.type === "persisted-atom-sync-request") {
+    // The local timeline records message types. Request outcomes go through
+    // the existing batched telemetry transport.
+    if (message?.type === "request-app-server-state") {
+      announceAppServerVersion().catch(error => window.__codexBrowserErrors.push(String(error)));
+    } else if (message?.type === "persisted-atom-sync-request") {
       reply({
         type: "persisted-atom-sync",
-        state: persistedAtoms,
+        state: { ...browserOnboardingDefaults, ...readPersistedAtoms() },
         canWritePrimaryWindowTabPersistence: true
       });
     } else if (message?.type === "persisted-atom-update") {
-      const key = typeof message.key === "string" ? message.key : "";
-      if (key) {
-        if (message.deleted || (message.value === undefined && message.recordUpdate === undefined)) {
-          delete persistedAtoms[key];
-        } else {
-          persistedAtoms[key] = message.value !== undefined
-            ? message.value
-            : message.recordUpdate;
-        }
-        savePersistedAtoms();
-      }
+      updatePersistedAtom(message);
     } else if (message?.type === "fetch") {
       const url = message.url || "";
       let params = {};
@@ -1122,6 +1327,18 @@
             responseType: "error", status: 400, headers: { "content-type": "application/json" },
             bodyJsonString: JSON.stringify({ error: String(error?.message || error) })
           }));
+        return;
+      }
+      if (url.endsWith("/set-global-state") && params.key === "selected-project") {
+        projectRequest("setSelection", { selection: params.value }).then(result => reply({
+          type: "fetch-response", requestId: message.requestId,
+          responseType: "success", status: 200, headers: { "content-type": "application/json" },
+          bodyJsonString: JSON.stringify(result)
+        })).catch(error => reply({
+          type: "fetch-response", requestId: message.requestId,
+          responseType: "error", status: 400, headers: { "content-type": "application/json" },
+          bodyJsonString: JSON.stringify({ error: String(error?.message || error) })
+        }));
         return;
       }
       if (hostFetchPaths.some(path => url.endsWith(path))) {
@@ -1192,43 +1409,38 @@
         const acquiring = url.endsWith("/queued-follow-up-send-lock-acquire");
         // The official queued-message runner must obtain the shared host lease
         // before it prepares a turn/steer or an automatic queued turn/start.
-        fetch(`/__bridge/queued-follow-up-send-lock/${acquiring ? "acquire" : "release"}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: message.body || "{}"
-        }).then(async response => {
-          const body = await response.json();
-          // An old backend must fail explicitly, not masquerade as a busy lock.
-          if (response.ok && acquiring && typeof body.acquired !== "boolean") {
-            throw new Error("Backend send lock response is missing acquired");
-          }
-          reply({
+        requestQueuedSendLock(acquiring ? "acquire" : "release", message.body || "{}")
+          .then(({ response, result: body }) => {
+            // An old backend must fail explicitly, not masquerade as a busy lock.
+            if (response.ok && acquiring && typeof body.acquired !== "boolean") {
+              throw new Error("Backend send lock response is missing acquired");
+            }
+            reply({
+              type: "fetch-response",
+              responseType: response.ok ? "success" : "error",
+              requestId: message.requestId,
+              status: response.status,
+              headers: { "content-type": "application/json" },
+              bodyJsonString: JSON.stringify(body)
+            });
+          }).catch(error => reply({
             type: "fetch-response",
-            responseType: response.ok ? "success" : "error",
+            responseType: "error",
             requestId: message.requestId,
-            status: response.status,
+            status: 502,
             headers: { "content-type": "application/json" },
-            bodyJsonString: JSON.stringify(body)
-          });
-        }).catch(error => reply({
-          type: "fetch-response",
-          responseType: "error",
-          requestId: message.requestId,
-          status: 502,
-          headers: { "content-type": "application/json" },
-          bodyJsonString: JSON.stringify({ error: String(error?.message || error) })
-        }));
+            bodyJsonString: JSON.stringify({ error: String(error?.message || error) })
+          }));
         return;
       }
       // Both desktop pin operations share the official global-state source.
       if (url.endsWith("/set-thread-pinned") || url.endsWith("/list-pinned-threads") ||
+          url.endsWith("/set-pinned-threads-order") ||
           (url.endsWith("/get-global-state") && params.key === "pinned-thread-ids")) {
         const isGlobalState = url.endsWith("/get-global-state");
-        fetch("/__bridge/pinned-threads", {
-          method: url.endsWith("/set-thread-pinned") ? "POST" : "GET",
-          headers: { "content-type": "application/json" },
-          ...url.endsWith("/set-thread-pinned") ? { body: JSON.stringify(params) } : {}
-        }).then(async response => {
+        const operation = url.endsWith("/set-thread-pinned") ? "set" :
+          url.endsWith("/set-pinned-threads-order") ? "setOrder" : "list";
+        sendPinnedThreads(operation, params).then(async response => {
           const data = await response.json();
           reply({
             type: "fetch-response",
@@ -1274,22 +1486,6 @@
             bodyJsonString: JSON.stringify({ error: String(error?.message || error) })
           });
         });
-        return;
-      }
-      if (url.endsWith("/paths-exist")) {
-        Promise.all((params.paths || []).map(async filePath => {
-          try {
-            await localFileRequest("stat", filePath);
-            return filePath;
-          } catch { return null; }
-        })).then(paths => reply({
-          type: "fetch-response",
-          responseType: "success",
-          requestId: message.requestId,
-          status: 200,
-          headers: { "content-type": "application/json" },
-          bodyJsonString: JSON.stringify({ existingPaths: paths.filter(Boolean) })
-        }));
         return;
       }
       if (url.endsWith("/developer-instructions")) {
@@ -1392,20 +1588,7 @@
         const values = url.endsWith("/set-setting")
           ? { [params.key]: params.value }
           : params.values || params.settings || params;
-        fetch("/__bridge/settings", {
-          method: saving ? "POST" : "GET",
-          cache: "no-store",
-          headers: { "content-type": "application/json" },
-          ...(saving ? { body: JSON.stringify(values) } : {})
-        }).then(async response => {
-          const updated = await response.json();
-          if (response.ok && updated && typeof updated === "object") {
-            // Replace, not merge: resetting a key must remove its cached value.
-            // Single and bulk reads also see changes made by another client.
-            for (const key of Object.keys(desktopSettings)) delete desktopSettings[key];
-            Object.assign(desktopSettings, updated);
-            applyBrowserAppearance();
-          }
+        requestDesktopSettings(saving ? values : undefined).then(({ response, settings: updated }) => {
           // This is the official desktop's response shape. A missing value
           // is intentional and lets the packaged renderer select its default.
           const body = response.ok
@@ -1434,7 +1617,7 @@
         return;
       }
       const body = url.endsWith("/get-global-state")
-        ? { value: globalState.get(params.key) ?? null }
+        ? { value: params.key === queuedFollowUpsKey ? readQueuedFollowUps() : globalState.get(params.key) ?? null }
         : url.endsWith("/account-info")
           ? {
               accountId: "browser-demo-account",
@@ -1446,32 +1629,9 @@
               hasChatGptToken: true
             }
         : url.endsWith("/set-global-state")
-          ? (() => {
-              globalState.set(params.key, params.value);
-              if (!authoritativeGlobalStateKeys.has(params.key)) {
-                persistBrowserGlobalState();
-              }
-              if (params.key === "appearance-settings" && params.value &&
-                  typeof params.value === "object") {
-                browserAppearance = { ...browserAppearance, ...params.value };
-                saveBrowserAppearance();
-              }
-              if (["uiFontSize", "chatFontSize", "codeFontSize"].includes(params.key)) {
-                browserAppearance = { ...browserAppearance, [params.key]: params.value };
-                saveBrowserAppearance();
-              }
-              return { success: true };
-            })()
+          ? writeBrowserGlobalState(params.key, params.value)
         : url.endsWith("/os-info")
-          ? {
-              platform: "win32",
-              osVersion: "10.0.0",
-              osRelease: "10.0.0",
-              isSystemBackdropSupported: false,
-              isVsCodeRunningInsideWsl: false,
-              isCodexRunningInsideWsl: false,
-              windowsAccountType: null
-            }
+          ? executionSystemInfo
         : url.endsWith("/is-copilot-api-available")
           ? { available: false }
         // Official null disables proxy overrides; {} would enable a bogus provider.
@@ -1483,16 +1643,6 @@
           ? { supported: false, configuredHotkey: null, configuredToggleHotkey: null }
         : url.endsWith("/codex-home")
           ? { codexHome: codexHomeRoot }
-        : url.endsWith("/workspace-root-options")
-          ? {
-              roots: projects.flatMap(project => project.rootPaths),
-              canonicalPathByRoot: Object.fromEntries(
-                projects.flatMap(project => project.rootPaths.map(root => [root, root]))
-              ),
-              labels: Object.fromEntries(
-                projects.flatMap(project => project.rootPaths.map(root => [root, project.name]))
-              )
-            }
         : url.endsWith("/locale-info")
           ? {
               ideLocale: desktopSettings.localeOverride || navigator.language || "en-US",
@@ -1807,10 +1957,345 @@
     isDeviceCheckSupported: () => false,
     isIntelMacBuild: () => false,
   };
+  async function announceAppServerVersion(repeat = false) {
+    const response = await fetch("/__bridge/status");
+    const { appServerVersion } = await response.json();
+    if (!appServerVersion) return;
+    const announce = () => reply({
+      type: "codex-app-server-initialized",
+      hostId: "local",
+      appServerVersion,
+      installedCodexVersion: appServerVersion
+    });
+    announce();
+    // The renderer may register its first listener after the host handshake.
+    if (repeat) [100, 500, 1500].forEach(delay => setTimeout(announce, delay));
+  }
+
+  async function requestHostOperation(request, params, signal) {
+    const response = await fetch("/__bridge/host-fetch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ request, params }),
+      signal
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `Host operation failed: ${request}`);
+    return result;
+  }
+
+  function createBrowserReviewComments(RpcTarget, channel) {
+    const subscriptions = new Map();
+    const request = (operation, threadId, params) =>
+      requestHostOperation("review-comments", { operation, threadId, ...params });
+    function publish(operation, threadId, snapshot) {
+      apply(operation, threadId, snapshot);
+      channel.postMessage({ operation, threadId, snapshot });
+    }
+    function apply(operation, threadId, snapshot) {
+      const key = JSON.stringify([operation, threadId]);
+      for (const listener of subscriptions.get(key) ?? []) listener.accept(snapshot);
+    }
+    channel.addEventListener("message", ({ data }) => {
+      if (["read", "readReview"].includes(data?.operation)) apply(data.operation, data.threadId, data.snapshot);
+    });
+
+    function subscribe(operation, threadId, callback) {
+      const key = JSON.stringify([operation, threadId]);
+      const listeners = subscriptions.get(key) ?? new Set();
+      subscriptions.set(key, listeners);
+      const retained = callback.dup();
+      let revision = -1;
+      const listener = { accept(snapshot) {
+        // A mutation can arrive before the initial HTTP snapshot returns.
+        if (!listeners.has(listener) || !snapshot || snapshot.revision <= revision) return;
+        revision = snapshot.revision;
+        const value = operation === "readReview" ? snapshot.comments : snapshot;
+        Promise.resolve().then(() => listeners.has(listener) ? retained(value) : undefined).catch(unsubscribe);
+      } };
+      function unsubscribe() {
+        if (!listeners.delete(listener)) return;
+        if (!listeners.size) subscriptions.delete(key);
+        retained[Symbol.dispose]();
+      }
+      listeners.add(listener);
+      retained.onRpcBroken(unsubscribe);
+      const lease = new class extends RpcTarget {
+        unsubscribe() { unsubscribe(); }
+        [Symbol.dispose]() { unsubscribe(); }
+      }();
+      return request(operation, threadId).then(snapshot => {
+        listener.accept(snapshot);
+        return lease;
+      }).catch(error => {
+        unsubscribe();
+        throw error;
+      });
+    }
+    async function updateThreads(operation, threadId, params) {
+      const updates = await request(operation, threadId, params);
+      for (const { conversationId, snapshot } of updates) publish("read", conversationId, snapshot);
+      return updates;
+    }
+    return {
+      commentAttachments: {
+        subscribe: (threadId, callback) => subscribe("read", threadId, callback),
+        async edit(threadId, edit) {
+          const snapshot = await request("edit", threadId, { edit });
+          publish("read", threadId, snapshot);
+          return snapshot;
+        },
+        transfer: (from, to) => updateThreads("transfer", from, { to }),
+        removeReviewThread: (threadId, reviewKey) => updateThreads("removeReviewThread", threadId, { reviewKey })
+      },
+      modelReviewComments: {
+        subscribe: (threadId, callback) => subscribe("readReview", threadId, callback),
+        async append(threadId, comments) {
+          const snapshot = await request("appendReview", threadId, { comments });
+          publish("readReview", threadId, snapshot);
+        }
+      }
+    };
+  }
+
+  function createBrowserCommandKeybindings({ commands, queryKey, invalidate }) {
+    const storageKey = "browser-shortcut-overrides-v1";
+    const isMacOS = /mac/i.test(navigator.userAgentData?.platform || navigator.platform || "");
+    const platform = isMacOS ? "darwin" : /linux/i.test(navigator.platform) ? "linux" : "win32";
+    const editable = command => command?.kind === "webview" && commands.AK(command) &&
+      !commands.uL(command, platform);
+    const getBindings = (state, commandId) => commands.ge({
+      commandId, keymapState: state, windowType: "electron", isMacOS
+    });
+    const get = async () => {
+      const desktop = await requestHostOperation("codex-command-keymap-state");
+      // The desktop keymap seeds the browser on first edit. Browser changes
+      // stay in browser storage, including reset, which restores built-in defaults.
+      const bindings = readPersistedAtoms()[storageKey] ?? desktop.bindings;
+      return { ...desktop, bindings, keymapPath: null };
+    };
+    const assign = (bindings, command, keys) => {
+      const next = bindings.filter(binding => binding.command !== command);
+      const normalized = new Map();
+      for (const key of keys) normalized.set(keySignature(key), key);
+      return next.concat([...normalized.values()].map(key => ({ command, key })));
+    };
+    // Normalize each stroke so multi-stroke shortcuts keep their full sequence.
+    const keySignature = value => value === null ? null : value.trim().split(/\s+/)
+      .map(key => commands.ps(key, isMacOS)).join(" ");
+    async function save(state, bindings) {
+      savePersistedAtom(storageKey, bindings);
+      await invalidate({ queryKey });
+      return { ...state, bindings };
+    }
+    return {
+      get,
+      async update({ commandId, update } = {}) {
+        if (!editable(commands.hF(commandId))) throw new Error("This shortcut is unavailable in the browser");
+        const action = update?.type;
+        const writesKey = ["set", "replace", "append"].includes(action);
+        const key = update?.accelerator;
+        if ((writesKey || action === "remove") && (typeof key !== "string" ||
+            !key.trim() || key.length > 128 || !commands.NY({ command: commandId, key }))) {
+          throw new Error("Unsupported shortcut for this command");
+        }
+        const state = await get();
+        const current = getBindings(state, commandId);
+        let next;
+        switch (action) {
+          case "set": next = [key, ...current.slice(1)]; break;
+          case "append": next = [...current, key]; break;
+          case "replace": {
+            if (!current.includes(update.previousAccelerator)) throw new Error("The shortcut has changed");
+            next = current.map(value => value === update.previousAccelerator ? key : value);
+            break;
+          }
+          case "remove": next = current.filter(value => value !== key); break;
+          case "clear": next = []; break;
+          case "reset": return save(state, assign(state.bindings, commandId, []));
+          default: throw new Error("Unknown shortcut update");
+        }
+        let bindings = assign(state.bindings, commandId, next.length ? next : [null]);
+        if (writesKey) {
+          const signature = keySignature(key);
+          for (const owner of commands.zQ) {
+            if (owner.id === commandId || !editable(owner) || commands.E_(owner.id, commandId, key)) continue;
+            const ownerKeys = getBindings(state, owner.id);
+            const remaining = ownerKeys.filter(value => keySignature(value) !== signature);
+            // Reassignment removes only the matching key, including built-in defaults.
+            if (remaining.length !== ownerKeys.length) {
+              bindings = assign(bindings, owner.id, remaining.length ? remaining : [null]);
+            }
+          }
+        }
+        return save(state, bindings);
+      },
+      async reset() { return save(await get(), []); }
+    };
+  }
+
+  function createWorkspaceRootsService() {
+    const pending = new Map();
+    return {
+      async read(requestId, params) {
+        const controller = new AbortController();
+        pending.set(requestId, controller);
+        try {
+          return await requestHostOperation("workspace-root-options", params, controller.signal);
+        } finally {
+          if (pending.get(requestId) === controller) pending.delete(requestId);
+        }
+      },
+      async cancel(requestId) {
+        pending.get(requestId)?.abort();
+      }
+    };
+  }
+
+  async function requestWorkspaceSearch(operation, params) {
+    const response = await fetch("/__bridge/workspace-search", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation, params })
+    });
+    if (!response.ok || !response.body) throw new Error("Workspace search request failed");
+    let partial = "";
+    // The renderer consumes a native stream through its existing host RPC transport.
+    return response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        const lines = (partial + chunk).split("\n");
+        partial = lines.pop();
+        for (const line of lines) if (line) controller.enqueue(JSON.parse(line));
+      },
+      flush(controller) {
+        if (partial) controller.enqueue(JSON.parse(partial));
+      }
+    }));
+  }
+
+  function sendPinnedThreads(operation, params) {
+    return fetch("/__bridge/pinned-threads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...params, operation })
+    });
+  }
+
+  const pinnedThreadService = Object.fromEntries([
+    "list", "set", "setOrder", "listSections", "listSectionThreadIds",
+    "setThreadSection", "createSection", "updateSection", "deleteSection"
+  ].map(operation => [operation, async (params = {}) => {
+    const response = await sendPinnedThreads(operation, params);
+    const result = await response.json();
+    if (!response.ok) throw Object.assign(new Error(result.error || "Pinned thread request failed"), result.rpcError);
+    if (operation !== "list" && operation !== "listSections" && operation !== "listSectionThreadIds") {
+      // The official renderer refreshes its pinned and section queries on this event.
+      reply({ type: "pinned-threads-updated", customSectionHostId: params.hostId ?? "local",
+        customSectionIds: [params.sectionId, params.previousSectionId].filter(Boolean) });
+    }
+    return result;
+  }]));
+
+  async function readLocalAccount() {
+    const response = await fetch("/__bridge/rpc", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        hostId: "local",
+        request: { id: `account-${crypto.randomUUID()}`, method: "account/read",
+          params: { refreshToken: false } }
+      })
+    });
+    const payload = await response.json();
+    if (!response.ok || payload.message?.error || !payload.message?.result) {
+      throw new Error("Could not read the local CLI account");
+    }
+    return payload.message.result;
+  }
+
+  const readLocaleInfo = () => ({
+    ideLocale: desktopSettings.localeOverride || navigator.language || "en-US",
+    systemLocale: navigator.language || "en-US"
+  });
+
   window.addEventListener("message", async (event) => {
     if (event.source !== window || event.data?.type !== "connect-app-host") return;
     try {
-      const rpc = await import("/assets/app-shared-dc8f183e4945.js");
+      const runtimePreload = document.querySelector('meta[name="codex-primary-runtime-preload"]');
+      let connectHost;
+      let appServerManagers;
+      let projectlessThreads;
+      let publishQueuedFollowUpsChange;
+      let broadcastClientEvent;
+      let getBrowserCommandKeybindings;
+      let reviewCommentServices;
+      const loadAccountInfo = async () => {
+        const { account, userId, workspaceRouting } = await readLocalAccount();
+        const accountId = workspaceRouting?.chatgptAccountId ?? null;
+        return {
+          accountId, userId: userId ?? null, authenticatedUserId: userId ?? null,
+          email: account?.email ?? null, plan: account?.planType ?? null,
+          computeResidency: null, hasChatGptToken: account?.type === "chatgpt" && !!accountId
+        };
+      };
+      if (runtimePreload) {
+        // Reuse the renderer's MessagePort implementation and its module registry.
+        const entry = [...document.querySelectorAll('script[type="module"][src]')].at(-1);
+        const { __webpack_require__: runtime } = await import(entry.src);
+        if (!runtime.m.ZG9f) runtime.C(await import(new URL("async/648541.50cf8fab35.js", entry.src).href));
+        const rpc = runtime("ZG9f");
+        connectHost = rpc.ab;
+        reviewCommentServices = createBrowserReviewComments(rpc.TF,
+          new BroadcastChannel(`codex-browser-review-comments:${paths.basePath}`));
+        let commandKeybindings;
+        // The command registry arrives with the renderer's lazy settings code.
+        getBrowserCommandKeybindings = () => commandKeybindings ??= createBrowserCommandKeybindings({
+          commands: runtime("AGyq"), queryKey: runtime("Kfzx").p, invalidate: invalidateQueryCache
+        });
+        // Use the same event envelope as the renderer's desktop IPC receiver.
+        publishClientEvent = (method, params) => runtime("Rpy5").Y(method, { params });
+        publishQueuedFollowUpsChange = () => publishClientEvent("query-cache-invalidate", {
+          queryKey: [queuedFollowUpsKey]
+        });
+        projectlessThreads = {
+          readWorkspaceRoot: async () => ({ workspaceRoot: projectlessWorkspaceRoot }),
+          // The renderer awaits a disposable operation's wait method.
+          createPaths: params => new class extends rpc.TF {
+            wait() { return requestHostOperation("projectless-thread-cwd", params); }
+          }()
+        };
+        let managerScope;
+        window.__codexBrowserBindManager = scope => { managerScope = scope; };
+        let localOwner;
+        const openManager = host => runtime("tH5d").browserManager(managerScope, host, localOwner);
+        // This service exposes the existing local manager to the new desktop UI.
+        appServerManagers = new class extends rpc.TF {
+          async subscribe(host, notify) {
+            if (host !== "local") throw new Error("Only the local app server is available");
+            try {
+              const { account, requiresOpenaiAuth, workspaceRouting, userId } = await readLocalAccount();
+              // Bind API-key or auth-free sessions to a local identity. The
+              // original renderer retains its workspace-owner assertion.
+              if (account?.type === "chatgpt" && workspaceRouting?.chatgptAccountId && userId) {
+                localOwner = { kind: "chatgpt", accountId: workspaceRouting.chatgptAccountId, userId };
+              } else if (account?.type === "apiKey" || (!account && requiresOpenaiAuth === false)) {
+                localOwner = { kind: "local" };
+              } else {
+                localOwner = undefined;
+              }
+              await notify({ status: "ready", manager: openManager(host) });
+            } catch (error) {
+              window.__codexBrowserErrors.push(String(error?.stack || error));
+              throw error;
+            }
+            return new class extends rpc.TF { unsubscribe() {} }();
+          }
+          openAccount(host) { return openManager(host); }
+        }();
+      } else {
+        const rpc = await import("/assets/app-shared-dc8f183e4945.js");
+        connectHost = rpc.DI;
+      }
       const ready = (data) => ({ status: "ready", data });
       const account = {
         account_id: "browser-demo-account",
@@ -1821,6 +2306,14 @@
         is_zdr: false,
         is_openai_internal: false
       };
+      async function readWorkspaceAccount() {
+        if (!usesCurrentRenderer) return account;
+        const local = await loadAccountInfo();
+        return local.accountId ? {
+          ...account, account_id: local.accountId,
+          account_user_id: local.userId, plan_type: local.plan
+        } : null;
+      }
       const jsonResponse = (body, status = 200) => ({
         response: new Response(JSON.stringify(body), {
           status,
@@ -1884,6 +2377,10 @@
         };
       };
       const threadProjectAssignments = {
+        async readMemberships() {
+          const state = await threadProjectStateRequest();
+          return { assignments: state.threadAssignments, projectlessThreadIds: state.projectlessThreadIds };
+        },
         async setAssignment(input, secondValue) {
           const { threadId, assignment } = readAssignmentArgs(input, secondValue);
           if (!threadId) return;
@@ -1926,9 +2423,7 @@
         if (!conversationId) return { status: "ignored" };
         const changed = setThreadUnread(hostId, conversationId, Boolean(hasUnreadTurn));
         if (changed) {
-          // Match the official client-coordination service by notifying the
-          // local renderer after the durable state has been updated.
-          notify("thread-read-state-changed", {
+          publishUnread({
             hostId,
             conversationId,
             hasUnreadTurn: Boolean(hasUnreadTurn)
@@ -1936,7 +2431,24 @@
         }
         return { status: "ok" };
       };
-      const host = rpc.DI(event.data.port, {
+      if (appServerManagers) {
+        // The sending tab already handled the mutation. Deliver its events to peers.
+        const methods = new Set([
+          "thread-archived", "thread-unarchived", "thread-queued-followups-changed", "query-cache-invalidate"
+        ]);
+        const channel = new BroadcastChannel(`codex-browser-client-coordination:${paths.basePath}`);
+        channel.addEventListener("message", ({ data }) => {
+          if (methods.has(data?.method)) publishClientEvent(data.method, data.params);
+        });
+        broadcastClientEvent = (method, params) => channel.postMessage({ method, params });
+      }
+      const invalidateQueryCache = async params => {
+        // The desktop invalidates the sending window along with its peers.
+        if (!Array.isArray(params?.queryKey)) return;
+        publishClientEvent("query-cache-invalidate", params);
+        broadcastClientEvent("query-cache-invalidate", params);
+      };
+      const hostOptions = {
         services: {
           // The renderer suspends first content on the app-info query.
           // Match the browser host identity rather than letting the query retry.
@@ -1945,7 +2457,9 @@
               appVersion: "0.0.0-browser-demo",
               buildNumber: "0",
               buildFlavor: "prod"
-            })
+            }),
+            getSystemInfo: async () => executionSystemInfo,
+            getLocaleInfo: async () => readLocaleInfo()
           },
           // Local projects are persisted by the browser backend in the same
           // global-state catalog used during HTML bootstrap and refreshes.
@@ -1972,6 +2486,36 @@
             upsertRemote: async () => { throw new Error("Remote projects are unavailable in this browser backend"); },
             renameRemote: async () => { throw new Error("Remote projects are unavailable in this browser backend"); }
           },
+          projectCatalog: {
+            async readLocalProjects() {
+              const { projects } = await readProjectSnapshot();
+              return Object.fromEntries(projects.map(project => [project.id, project]));
+            },
+            // This host exposes a local project catalog only.
+            async readRemoteProjects() { return undefined; },
+            async readSelection() {
+              const { selectedProject } = await readProjectSnapshot();
+              return selectedProject?.type === "local" ? selectedProject : null;
+            }
+          },
+          projectPresentation: {
+            async readAppearances() { return (await readProjectSnapshot()).projectAppearances; },
+            async readOrder() { return (await readProjectSnapshot()).projectOrder; },
+            async readPinnedProjects() { return (await readProjectSnapshot()).pinnedProjectIds; },
+            async setPinnedProjects(projectIds) {
+              await projectRequest("setPinnedProjects", { projectIds });
+              reply({ type: "global-state-updated", keys: ["pinned-project-ids"] });
+            }
+          },
+          windowTitle: {
+            async setTitle(title) { document.title = title?.trim() || "Codex"; }
+          },
+          mailProvider: {
+            async getForEmailDomain(domain) {
+              const { provider } = await requestHostOperation("email-domain-mail-provider", { domain });
+              return provider;
+            }
+          },
           // The official desktop-notifications service resolves this RPC
           // service from the host container, rather than window.electronBridge.
           // Keep the callback parameters accepted even though Windows Toast
@@ -1982,9 +2526,21 @@
             },
             async hide(payload = {}) {
               return window.electronBridge.notifications.hide(payload);
-            }
+            },
+            // Presence heartbeats are sent from the mirrored browser route.
+            registerVisibleConversation() {}
           },
           threadProjectAssignments,
+          workspaceRoots: createWorkspaceRootsService(),
+          repositoryOrigins: {
+            // The desktop's second argument labels Git telemetry only.
+            read: params => requestHostOperation("git-origins", params)
+          },
+          gitFiles: { readBinary: params => requestHostOperation("read-git-file-binary", params) },
+          workspaceSearch: {
+            search: params => requestWorkspaceSearch("search", params),
+            recentFiles: params => requestWorkspaceSearch("recentFiles", params)
+          },
           projectlessWorkspace: {
             async chooseDirectory() {
               const response = await fetch("/__bridge/projectless-workspace-directory", { method: "POST" });
@@ -1994,6 +2550,101 @@
             }
           },
           threadReadStateChanged,
+          ...(appServerManagers ? {
+            appServerManagers,
+            ...reviewCommentServices,
+            queryCache: { invalidateQueryCache },
+            commandKeybindings: {
+              get: () => getBrowserCommandKeybindings().get(),
+              update: params => getBrowserCommandKeybindings().update(params),
+              reset: () => getBrowserCommandKeybindings().reset()
+            },
+            clientCoordination: {
+              threadReadStateChanged,
+              invalidateQueryCache,
+              threadArchived: async params => broadcastClientEvent("thread-archived", params),
+              threadUnarchived: async params => broadcastClientEvent("thread-unarchived", params),
+              threadQueuedFollowUpsChanged: async params => broadcastClientEvent("thread-queued-followups-changed", params)
+            },
+            pinnedThreads: pinnedThreadService,
+            settings: {
+              async readAll() {
+                const { response, settings } = await requestDesktopSettings();
+                if (!response.ok) throw new Error(settings.error || "Failed to read desktop settings");
+                return { configuredValues: settings, values: settings };
+              },
+              async read(key) {
+                const { response, settings } = await requestDesktopSettings();
+                if (!response.ok) throw new Error(settings.error || "Failed to read desktop settings");
+                const value = Object.hasOwn(settings, key) ? settings[key] : undefined;
+                return { configured: value, effective: value };
+              },
+              async write(key, value) {
+                const { response, settings } = await requestDesktopSettings({ [key]: value ?? null });
+                if (!response.ok) throw new Error(settings.error || "Failed to save desktop settings");
+              },
+              // The renderer invalidates and reloads its settings query after a write.
+              subscribe: async () => null
+            },
+            queuedFollowUps: {
+              read: async () => ({ state: readQueuedFollowUps() }),
+              write: async state => { writeBrowserGlobalState(queuedFollowUpsKey, state); }
+            },
+            queuedSendLocks: {
+              async acquire(params) {
+                const { response, result } = await requestQueuedSendLock("acquire", JSON.stringify(params));
+                if (!response.ok || typeof result.acquired !== "boolean") {
+                  throw new Error(result.error || "Failed to acquire queued message send lock");
+                }
+                return result;
+              },
+              async release(params) {
+                const { response, result } = await requestQueuedSendLock("release", JSON.stringify(params));
+                if (!response.ok) throw new Error(result.error || "Failed to release queued message send lock");
+              }
+            },
+            // The current renderer reads account metadata through its own service.
+            accountInfo: { readAccountInfo: async () => ready(await loadAccountInfo()) },
+            threadConfiguration: {
+              // CLI loads its own instructions and MCP from config. Browser
+              // clients do not append the desktop-only tool instructions.
+              readDeveloperInstructions: async () => ({ instructions: "" }),
+              readMcpConfig: async () => ({ config: {} })
+            },
+            // Newer renderers read state over the host port instead of host fetch.
+            applicationState: {
+              async read(key) {
+                if (key === "pinned-thread-ids") {
+                  const response = await fetch("/__bridge/pinned-threads");
+                  const result = await response.json();
+                  if (!response.ok) throw new Error(result.error || "Failed to read pinned chats");
+                  return { value: result.threadIds };
+                }
+                if (Object.values(threadProjectStateKeys).includes(key)) await threadProjectStateRequest();
+                return { value: globalState.get(key) ?? null };
+              },
+              async write(key, value) {
+                if (key === "selected-project") return projectRequest("setSelection", { selection: value });
+                if (Object.values(threadProjectStateKeys).includes(key)) {
+                  await threadProjectStateRequest({ operation: "setGlobalState", key, value });
+                  return { success: true };
+                }
+                return writeBrowserGlobalState(key, value);
+              }
+            },
+            executionPaths: {
+              async readCodexHome(host = "local") {
+                if (host !== "local") throw new Error("Only local execution paths are available");
+                return codexHomeRoot;
+              },
+              async readHomePaths(host = "local") {
+                if (host !== "local") throw new Error("Only local execution paths are available");
+                // Return the shape consumed by workspace and worktree inspection.
+                return { codexHome: codexHomeRoot };
+              }
+            },
+            projectlessThreads
+          } : {}),
             // File-reference menus call the host service through the RPC
             // container, not through window.electronBridge. Keep the service
             // contract aligned with the official renderer's openIn module.
@@ -2080,6 +2731,9 @@
             transferSessionOwnership: async () => false
           },
           workspaceFiles: {
+            // Turn preparation uses the same CLI-backed operation as the older renderer.
+            createDirectory: ({ hostId, path }) => requestHostOperation("ensure-directory", { hostId, path }),
+            findExistingPaths: params => requestHostOperation("paths-exist", params),
             saveCopy: async ({ path: filePath } = {}) => downloadWorkspaceFile(filePath),
             // Text previews use downloadCopy while artifact menus use saveCopy.
             downloadCopy: async ({ path: filePath } = {}) => downloadWorkspaceFile(filePath),
@@ -2090,6 +2744,18 @@
               return file.dataBase64 == null
                 ? { text: file.content }
                 : { blob: file.dataBase64, mimeType: file.mimeType };
+            },
+            async readBinary({ path: filePath, hostId = "local", environmentId, maxBytes, resourceRoot, followSymlinks } = {}) {
+              // Local thread attachments can explicitly name the local environment.
+              if (hostId !== "local" || (environmentId != null && environmentId !== "local")) {
+                throw new Error("Only local file reads are available");
+              }
+              // The local preview endpoint does not enforce scoped resource reads.
+              if (resourceRoot != null || followSymlinks === false) {
+                throw new Error("Scoped binary file reads are unavailable");
+              }
+              const file = await localFileRequest("read", filePath, { representation: "base64", maxBytes });
+              return { contentsBase64: file.dataBase64, mimeType: file.mimeType };
             },
             async getThumbnailDataUrl({ path: filePath } = {}) {
               const file = await localFileRequest("read", filePath, { representation: "base64" });
@@ -2116,6 +2782,11 @@
               }
               return localFileRequest("write", filePath, { dataBase64, content: text, expectedMtimeMs });
             },
+            async saveText({ hostId = "local", path: filePath, content, expectedMtimeMs } = {}) {
+              if (hostId !== "local") throw new Error("Only local text file saves are available");
+              const { outcome, mtimeMs } = await localFileRequest("save-text", filePath, { content, expectedMtimeMs });
+              return { outcome, mtimeMs };
+            },
             async createTemporaryFile({ bytes, fileName } = {}) {
               const value = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
               let binary = "";
@@ -2130,16 +2801,60 @@
             async getMetadata({ path: filePath } = {}) {
               return localFileRequest("metadata", filePath);
             },
+            async inspect({ hostId, path: filePath, contentSampleByteLimit, contentSampleMaxFileBytes } = {}) {
+              if (hostId != null && hostId !== "local") throw new Error("Only local file inspection is available");
+              const { contentKind, createdAtMs, isFile, mtimeMs, sizeBytes } =
+                await localFileRequest("metadata", filePath, { contentSampleByteLimit, contentSampleMaxFileBytes,
+                  sampleContent: Number.isSafeInteger(contentSampleByteLimit) && contentSampleByteLimit > 0 });
+              return { contentKind: contentKind ?? undefined, createdAtMs, isFile, mtimeMs, sizeBytes };
+            },
+            async readText({ hostId, path: filePath } = {}) {
+              if (hostId != null && hostId !== "local") throw new Error("Only local file reads are available");
+              const { content } = await localFileRequest("read", filePath, { representation: "text" });
+              return { contents: content };
+            }
+          },
+          customAgents: {
+            list: roots => requestHostOperation("custom-agents", { roots })
           },
           fileAttachments: {
+            ...(window.__codexBrowserAttachments?.pickHostFiles ? {
+              pickFiles: options => window.__codexBrowserAttachments.pickHostFiles(options, {
+                directory: `${codexHomeRoot}/attachments/browser-reuse`,
+                request: localFileRequest
+              })
+            } : {}),
             async persistImageFileToTemp({ bytes, mimeType } = {}) {
-              const imageBytes = bytes instanceof Uint8Array
-                ? bytes
-                : new Uint8Array(bytes || []);
+              const maxBytes = 16 * 1024 * 1024;
               let binary = "";
-              for (let offset = 0; offset < imageBytes.length; offset += 8192) {
-                binary += String.fromCharCode(...imageBytes.subarray(offset, offset + 8192));
+              const append = chunk => {
+                if (!(chunk instanceof Uint8Array)) throw new Error("Invalid image attachment bytes");
+                if (binary.length + chunk.byteLength > maxBytes) throw new Error("Image attachment is too large");
+                for (let offset = 0; offset < chunk.length; offset += 8192) {
+                  binary += String.fromCharCode(...chunk.subarray(offset, offset + 8192));
+                }
+              };
+              if (bytes && typeof bytes.getReader === "function") {
+                // The current renderer passes a remote ReadableStream through host RPC.
+                const reader = bytes.getReader();
+                try {
+                  while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    append(value);
+                  }
+                } catch (error) {
+                  await reader.cancel().catch(() => {});
+                  throw error;
+                } finally {
+                  reader.releaseLock();
+                }
+              } else if (bytes instanceof Uint8Array) {
+                append(bytes);
+              } else if (bytes instanceof ArrayBuffer || Array.isArray(bytes)) {
+                append(new Uint8Array(bytes));
               }
+              if (!binary.length) throw new Error("Image attachment is empty");
               const response = await fetch("/__bridge/image-attachment", {
                 method: "POST",
                 headers: { "content-type": "application/json" },
@@ -2168,28 +2883,43 @@
               const path = url.pathname;
               seen.push({ at: performance.now(), type: "host-http-fetch", path });
               if (path.endsWith("/accounts/check/v4-2023-04-27")) {
+                const workspaceAccount = await readWorkspaceAccount();
+                if (!workspaceAccount) return jsonResponse({ account_ordering: [], accounts: {} });
                 return jsonResponse({
-                  account_ordering: [account.account_id],
+                  account_ordering: [workspaceAccount.account_id],
                   accounts: {
-                    [account.account_id]: { account, can_access_with_session: true }
+                    [workspaceAccount.account_id]: {
+                      account: workspaceAccount,
+                      can_access_with_session: true,
+                      // The homepage reads entitlement fields as soon as a
+                      // matching account exists. CLI does not supply trial data.
+                      entitlement: { expires_at: null, subscription_id: null },
+                      last_active_subscription: {}
+                    }
                   }
                 });
               }
               if (path.endsWith("/accounts/optimized/check")) {
+                const workspaceAccount = await readWorkspaceAccount();
+                if (!workspaceAccount) return jsonResponse({ error: "No ChatGPT workspace" }, 404);
                 return jsonResponse({
-                  account,
+                  account: workspaceAccount,
                   account_user: {
                     seat_type: "standard",
-                    account_user_id: account.account_user_id,
+                    account_user_id: workspaceAccount.account_user_id,
                     pending_seat_upgrade_request: false
                   }
                 });
               }
               if (path.endsWith("/wham/accounts/check")) {
+                const workspaceAccount = await readWorkspaceAccount();
+                if (!workspaceAccount) {
+                  return jsonResponse({ accounts: [], default_account_id: null, account_ordering: [] });
+                }
                 return jsonResponse({
-                  accounts: [{ ...account, id: account.account_id }],
-                  default_account_id: account.account_id,
-                  account_ordering: [account.account_id]
+                  accounts: [{ ...workspaceAccount, id: workspaceAccount.account_id }],
+                  default_account_id: workspaceAccount.account_id,
+                  account_ordering: [workspaceAccount.account_id]
                 });
               }
               if (path === "/wham/usage") {
@@ -2222,9 +2952,8 @@
                 return jsonResponse({
                   has_updates: true,
                   time: Date.now(),
-                  // Enable only the renderer gate needed for CLI-supported
-                  // Ultra/multi-agent controls. Model/list still determines
-                  // each model's efforts; this never invents model capability.
+                  // CLI model/list determines the supported reasoning efforts.
+                  // This UI gate lets the picker expose the supported options.
                   feature_gates: {
                     "1186680773": {
                       name: "1186680773", value: true,
@@ -2250,7 +2979,7 @@
             async cancel() {}
           },
           accessInputs: {
-            readAccountInfo: async () => ready({
+            readAccountInfo: async () => ready(usesCurrentRenderer ? await loadAccountInfo() : {
               accountId: account.account_id,
               userId: account.account_user_id,
               authenticatedUserId: account.account_user_id,
@@ -2259,14 +2988,17 @@
               computeResidency: null,
               hasChatGptToken: true
             }),
-            readAccounts: async () => ready({
-              accounts: [{
-                ...account,
-                id: account.account_id
-              }],
-              default_account_id: "browser-demo-account",
-              account_ordering: ["browser-demo-account"]
-            }),
+            readAccounts: async () => {
+              const entry = await readWorkspaceAccount();
+              if (!entry) {
+                return ready({ accounts: [], default_account_id: null, account_ordering: [] });
+              }
+              return ready({
+                accounts: [{ ...entry, id: entry.account_id }],
+                default_account_id: entry.account_id,
+                account_ordering: [entry.account_id]
+              });
+            },
             readWorkspaceSettings: async () => ready({
               beta_settings: {},
               // The official capability gate reads this exact workspace
@@ -2281,22 +3013,20 @@
             invalidateWorkspaceSettings: async () => {}
           }
         }
-      });
-      window.__codexBrowserHost = host;
-      fetch("/__bridge/status").then(response => response.json()).then(status => {
-        if (!status.appServerVersion) return;
-        const announce = () => reply({
-          type: "codex-app-server-initialized",
-          hostId: "local",
-          appServerVersion: status.appServerVersion,
-          installedCodexVersion: status.appServerVersion
+      };
+      window.__codexFrontendAudit?.watchHostHandlers(hostOptions.services);
+      const host = connectHost(event.data.port, hostOptions);
+      if (publishQueuedFollowUpsChange) {
+        window.addEventListener("storage", event => {
+          if (event.key !== browserGlobalStateStorageKey && event.key !== null) return;
+          const queueState = value => readPersistedGlobalState(value)[queuedFollowUpsKey];
+          if (JSON.stringify(queueState(event.oldValue)) !== JSON.stringify(queueState(event.newValue))) {
+            publishQueuedFollowUpsChange();
+          }
         });
-        announce();
-        // The renderer installs its host-state listener after connect-app-host
-        // returns. Repeat briefly so version-gated operations such as thread
-        // forking do not observe a missing app-server version.
-        [100, 500, 1500].forEach(delay => setTimeout(announce, delay));
-      }).catch(error => window.__codexBrowserErrors.push(String(error)));
+      }
+      window.__codexBrowserHost = host;
+      announceAppServerVersion(true).catch(error => window.__codexBrowserErrors.push(String(error)));
       seen.push({ at: performance.now(), type: "host-connected" });
     } catch (error) {
       window.__codexBrowserErrors.push(String(error?.stack || error));

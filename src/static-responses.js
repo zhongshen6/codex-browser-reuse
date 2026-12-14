@@ -63,24 +63,37 @@ function streamFile(request, response, filename, stat, headers) {
   return true;
 }
 
-function createStaticResponder({ projectRoot, deployment, extensionLoader } = {}) {
-  const prepared = projectRoot ? createPrebuiltFrontend(projectRoot) : null;
+function createStaticResponder({ projectRoot, deployment, extensionLoader, frontend } = {}) {
+  const prepared = projectRoot ? createPrebuiltFrontend(projectRoot, frontend) : null;
+  const preparedNames = frontend?.discover ? null : new Set((frontend?.assetNames || BUILD_ASSETS).map(name => path.basename(name)));
+  let pageContext;
+  function currentVersion() {
+    // Refresh extension switches once per document, not for each lazy import.
+    pageContext = buildContext(deployment, extensionLoader);
+    return prepared?.version(pageContext);
+  }
 
-  function sendPrebuilt(request, response, filename, stat, headers) {
+  function sendPrebuilt(request, response, filename, stat, headers, requestedVersion) {
     // Only selected official resources can use prepared output, before adaptation.
     // Most module imports bypass this path without reading extension configuration.
     // Range offsets and no-transform refer to the unencoded representation.
-    if (!prepared || !BUILD_ASSETS.includes(path.basename(filename)) ||
+    if (!prepared || (preparedNames && !preparedNames.has(path.basename(filename))) ||
         !["GET", "HEAD"].includes(request.method) || request.headers.range ||
         headers["content-encoding"] ||
         String(headers["cache-control"] || "").split(",")
           .some(value => value.trim().toLowerCase() === "no-transform")) return false;
-    const files = prepared.lookup(filename, stat, buildContext(deployment, extensionLoader));
+    const context = requestedVersion && pageContext || buildContext(deployment, extensionLoader);
+    const files = prepared.lookup(filename, stat, context);
     if (!files) return false;
     // Never negotiate an on-disk codec that disappeared or failed validation.
     const accepted = acceptedEncodings(request.headers["accept-encoding"],
       ["br", "gzip"].filter(name => files[name]));
     const output = responseHeaders(headers);
+    // An old open tab may still request a previous URL after an upgrade.
+    // Only the exact version published by this manifest can be cached.
+    if (requestedVersion && requestedVersion === prepared.version(context)) {
+      output["cache-control"] = "private, max-age=31536000, immutable";
+    }
     if (!accepted.encoding && !accepted.identityAllowed) {
       reject(response, output);
       return true;
@@ -117,7 +130,7 @@ function createStaticResponder({ projectRoot, deployment, extensionLoader } = {}
     if (!streamFile(request, response, filename, stat, output)) reject(response, output, 500);
   }
 
-  return { sendPrebuilt, sendBuffer, sendFile };
+  return { currentVersion, sendPrebuilt, sendBuffer, sendFile };
 }
 
 module.exports = { createStaticResponder, acceptedEncodings };

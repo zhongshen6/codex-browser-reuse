@@ -1,0 +1,5 @@
+/* Current desktop sidebars identify built-in destinations semantically. */
+[data-sidebar-destination="builtin:automations"],
+[data-sidebar-destination="builtin:inbox"] {
+  display: none !important;
+}

@@ -3,5 +3,6 @@
   "group": "plugins",
   "order": 65,
   "defaultEnabled": true,
+  "runtime": "runtime.js",
   "coreAdapter": true
 }

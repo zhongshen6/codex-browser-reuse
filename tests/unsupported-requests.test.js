@@ -17,12 +17,18 @@ function fixture(rpcMessage, hostResponse = { status: 200, body: {} }) {
   const replies = [];
   const calls = [];
   const globalState = new Map();
+  const localStorage = new Map();
   const location = { href: "http://localhost/codex/", origin: "http://localhost" };
   const context = vm.createContext({
     URL, location,
     window: { location, postMessage: value => replies.push(JSON.parse(JSON.stringify(value))) },
     performance: { now: () => 0 }, globalState,
     authoritativeGlobalStateKeys: new Set(), browserAppearance: {},
+    queuedFollowUpsKey: "queued-follow-ups", browserGlobalStateStorageKey: "browser-state",
+    localStorage: {
+      getItem: key => localStorage.get(key),
+      setItem: (key, value) => localStorage.set(key, value)
+    },
     // These known state keys are handled by the dedicated persistence fixture.
     threadProjectStateKeys: {
       threadAssignments: "thread-project-assignments",
@@ -30,7 +36,7 @@ function fixture(rpcMessage, hostResponse = { status: 200, body: {} }) {
       threadWorkspaceRootHints: "thread-workspace-root-hints",
       threadProjectlessOutputDirectories: "thread-projectless-output-directories"
     },
-    persistBrowserGlobalState() {}, saveBrowserAppearance() {}, clearThreadUnread() {},
+    saveBrowserAppearance() {}, clearThreadUnread() {},
     recordThreadProjects() {}, recordThreadProject() {},
     desktopSettings: { localeOverride: "zh-CN" }, navigator: { language: "en-US" },
     codexHomeRoot: "C:/test/.codex", demoRoot: "C:/test/workspace", projects: [],
@@ -39,6 +45,7 @@ function fixture(rpcMessage, hostResponse = { status: 200, body: {} }) {
       calls.push({ url, options });
       // No real backend or model request: preserve production response envelopes.
       return url === "/__bridge/host-fetch"
+        || url === "/__bridge/pinned-threads"
         ? { status: hostResponse.status, ok: hostResponse.status < 400,
           json: async () => hostResponse.body }
         : { json: async () => ({ hostId: "test-host", message: rpcMessage }) };
@@ -48,7 +55,11 @@ function fixture(rpcMessage, hostResponse = { status: 200, body: {} }) {
   vm.runInContext([
     section("  const telemetryQueue =", "  const flushBridgeTelemetry ="),
     section("  const pendingMcpRequests =", "  const notificationClientId ="),
+    section("  const executionSystemInfo =", "  const unreadThreadStateKey ="),
+    section("  function readPersistedGlobalState(", "  for (const [key, value]"),
+    section("  function writeBrowserGlobalState(", "  let threadAssignments ="),
     section("  const realMethods =", "  let notificationCursor ="),
+    section("  function sendPinnedThreads(", "  async function readLocalAccount("),
     section("  const record = (message) =>", "  const forwardServerResponse ="),
     "globalThis.fixture = { record, telemetryQueue, realMethods };"
   ].join("\n"), context);
@@ -75,7 +86,7 @@ const hostFetch = (url, params = {}) => ({
 test("unknown reads and writes return unsupported instead of reporting success", async () => {
   for (const route of [
     "/unknown-read", "/unimplemented-file-write",
-    "/set-pinned-threads-order", "/create-automation", "/external-agent-import-start"
+    "/create-automation", "/external-agent-import-start"
   ]) {
     const f = fixture();
     const { replies, events } = await f.dispatch(hostFetch(route, { value: "private-data" }));
@@ -89,12 +100,58 @@ test("unknown reads and writes return unsupported instead of reporting success",
     assert.equal(body.code, "BRIDGE_UNSUPPORTED_REQUEST");
     assert.equal(body.request, route);
     assert.match(body.error, /不支持/);
-    // Passive request diagnostics are allowed; unsupported operations must not execute.
-    assert.deepEqual(f.calls.map(call => call.url), ["/__bridge/message"]);
+    // Reporting an unsupported request must not issue its own HTTP request.
+    assert.deepEqual(f.calls, []);
     assert.equal(events.at(-1).outcome, "error");
     assert.equal(events.at(-1).category, "unhandled");
     assert.equal(events.at(-1).empty, false);
   }
+});
+
+test("pin reordering and path checks use their backend adapters", async () => {
+  const pin = fixture(null, { status: 200, body: { success: true } });
+  const order = { threadIds: ["b", "a"] };
+  await pin.dispatch(hostFetch("/set-pinned-threads-order", order));
+  assert.deepEqual(JSON.parse(pin.calls.find(call => call.url === "/__bridge/pinned-threads").options.body),
+    { ...order, operation: "setOrder" });
+
+  const paths = { paths: ["C:/missing"] };
+  const file = fixture(null, { status: 502, body: { error: "Access denied" } });
+  const { replies } = await file.dispatch(hostFetch("/paths-exist", paths));
+  assert.equal(replies[0].status, 502);
+  assert.deepEqual(JSON.parse(file.calls.find(call => call.url === "/__bridge/host-fetch").options.body),
+    { request: "paths-exist", params: paths });
+});
+
+test("workspace root queries share the backend and cancel only the matching read", async () => {
+  const received = new Map();
+  const context = vm.createContext({
+    AbortController,
+    requestHostOperation(request, params, signal) {
+      assert.equal(request, "workspace-root-options");
+      received.set(params.id, signal);
+      return new Promise((resolve, reject) => {
+        if (params.id === "resolved") return resolve({ roots: ["C:/workspace"] });
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }
+  });
+  vm.runInContext(section("  function createWorkspaceRootsService(", "  function sendPinnedThreads(") +
+    "\nglobalThis.service = createWorkspaceRootsService();", context);
+  const first = context.service.read("first", { id: "first" });
+  const second = context.service.read("second", { id: "second" });
+  await context.service.cancel("first");
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(received.get("second").aborted, false);
+  await context.service.cancel("second");
+  await assert.rejects(second, { name: "AbortError" });
+  assert.deepEqual(await context.service.read("resolved", { id: "resolved" }), { roots: ["C:/workspace"] });
+
+  const old = fixture(null, { status: 200, body: { roots: ["C:/workspace"] } });
+  const { replies } = await old.dispatch(hostFetch("/workspace-root-options"));
+  assert.equal(replies[0].status, 200);
+  assert.deepEqual(JSON.parse(old.calls.find(call => call.url === "/__bridge/host-fetch").options.body),
+    { request: "workspace-root-options", params: {} });
 });
 
 test("unimplemented lists no longer masquerade as legitimately empty collections", async () => {

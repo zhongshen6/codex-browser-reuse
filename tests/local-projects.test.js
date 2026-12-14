@@ -50,6 +50,38 @@ test("project editing and ordering preserve unrelated state", () => {
   }
 });
 
+test("project presentation persists pinned IDs and clears an appearance without losing other data", () => {
+  const f = fixture();
+  try {
+    const statePath = path.join(f.root, ".codex-global-state.json");
+    const { result: { projectId } } = f.store.dispatch("createLocal", {
+      name: "Project", sources: [f.source], appearance: { color: "green" }
+    });
+    const persisted = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    fs.writeFileSync(statePath, JSON.stringify({ ...persisted, "pinned-thread-ids": ["thread"] }));
+    const pinWrite = f.store.dispatch("setPinnedProjects", { projectIds: [projectId, "remote", projectId] });
+    assert.deepEqual(pinWrite.snapshot.pinnedProjectIds, [projectId, "remote"]);
+    const reopened = createLocalProjects({ filePath: statePath });
+    reopened.dispatch("setSelection", { selection: null });
+    assert.equal(f.store.snapshot().selectedProject, null);
+    assert.throws(() => reopened.dispatch("setSelection", {
+      selection: { type: "local", projectId: "missing" }
+    }), /unavailable/);
+    reopened.dispatch("setSelection", { selection: { type: "local", projectId } });
+    assert.deepEqual(f.store.snapshot().selectedProject, { type: "local", projectId });
+    assert.deepEqual(reopened.snapshot().projectAppearances, { [projectId]: { color: "green" } });
+    assert.deepEqual(reopened.snapshot().pinnedProjectIds, [projectId, "remote"]);
+    assert.throws(() => reopened.dispatch("setPinnedProjects", { projectIds: [42] }), /array of strings/);
+    reopened.dispatch("setAppearance", { projectId, appearance: null });
+    assert.deepEqual(reopened.snapshot().projectAppearances, {});
+    assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8"))["pinned-thread-ids"], ["thread"]);
+    reopened.dispatch("setPinnedProjects");
+    assert.deepEqual(reopened.snapshot().pinnedProjectIds, []);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test("invalid project roots fail before writing state", () => {
   const f = fixture();
   try {

@@ -42,6 +42,43 @@ test("directory creation is forwarded to CLI and never duplicated locally", asyn
   assert.match(requests[0].id, /^host-fetch-/);
 });
 
+test("path checks forward unique paths and distinguish absence from CLI failure", async () => {
+  const exists = path.resolve("AGENTS.md");
+  const { handle, requests } = fixture({ files: new Map([[exists, "project instructions"]]) });
+  assert.deepEqual(await handle("paths-exist", { hostId: "local", paths: ["AGENTS.md", "missing", "AGENTS.md"] }),
+    { existingPaths: ["AGENTS.md", "AGENTS.md"] });
+  assert.deepEqual(requests.map(request => [request.method, request.params.path]), [
+    ["fs/getMetadata", exists], ["fs/getMetadata", path.resolve("missing")]
+  ]);
+
+  const denied = { code: -32603, message: "Access denied (os error 5)" };
+  const failed = fixture({ overrides: { rpc: async () => ({ error: denied }) } });
+  await assert.rejects(failed.handle("paths-exist", { paths: ["blocked"] }), error => error.rpcError === denied);
+});
+
+test("workspace root options report live project roots and canonical paths separately", async () => {
+  const first = path.resolve("first");
+  const second = path.resolve("second");
+  const alias = path.resolve("alias");
+  const offline = path.resolve("offline");
+  let projects = [{ name: "Project", rootPaths: [first, offline] }];
+  const { handle } = fixture({ overrides: {
+    workspaceProjects: () => projects,
+    resolvePath: root => {
+      if (root === offline) throw Object.assign(new Error("Offline"), { code: "ENOENT" });
+      return root === alias ? first : root;
+    }
+  } });
+  assert.deepEqual(await handle("workspace-root-options", { hostId: "local", canonicalizeRoots: [alias] }), {
+    roots: [first, offline],
+    labels: { [first]: "Project", [offline]: "Project" },
+    canonicalPathByRoot: { [first]: first, [alias]: first }
+  });
+  projects = [{ name: "Second", rootPaths: [second] }];
+  assert.deepEqual((await handle("workspace-root-options")).roots, [second]);
+  await assert.rejects(handle("workspace-root-options", { hostId: "remote" }), /Remote hosts/);
+});
+
 test("CLI errors, unsupported hosts and excluded features remain explicit", async () => {
   const { handle } = fixture({ overrides: {
     rpc: async () => ({ error: { code: -32000, message: "permission denied" } })
@@ -134,7 +171,8 @@ test("real Git origins and worktree shell config match desktop contracts", async
   // Temporary repositories avoid changing the user's branches or remotes.
   const files = new Map();
   const { handle } = fixture({ files, overrides: { projectRoots: () => [root] } });
-  const result = await handle("git-origins", { dirs: [root, sub, sub] });
+  // A pending workspace root must not block discovery of real repositories.
+  const result = await handle("git-origins", { dirs: ["", root, " ", sub, sub] });
   assert.equal(result.origins.length, 2);
   assert.equal(result.origins[0].originUrl, "https://example.test/repository.git");
   assert.equal(path.resolve(result.origins[1].root), root);
@@ -158,4 +196,30 @@ test("missing Git truthfully disables origins and shell environment", async () =
     { shellEnvironment: null });
   // Disabling Git must not execute filesystem or model requests.
   assert.deepEqual(requests, []);
+});
+
+test("Git image reads track HEAD, the index and the blob ID independently of the worktree", async t => {
+  const { mkdtemp, rm, writeFile } = fs;
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "codex-git-file-test-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  try { await execute("git", ["--version"]); } catch { return t.skip("Git unavailable"); }
+  const git = args => execute("git", args, { cwd });
+  const storedPath = "preview image.png";
+  const file = path.join(cwd, storedPath);
+  await git(["init"]);
+  await writeFile(file, Buffer.from([0, 255, 1]));
+  await git(["add", "--", storedPath]);
+  await git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture"]);
+  const oid = (await git(["rev-parse", "HEAD:" + storedPath])).stdout.trim();
+  await writeFile(file, Buffer.from([0, 128, 2]));
+  await git(["add", "--", storedPath]);
+  await writeFile(file, Buffer.from([0, 64, 3]));
+  const { handle } = fixture();
+  const request = (ref, filePath = file) => handle("read-git-file-binary", { cwd, path: filePath, ref });
+  assert.deepEqual(await request("head"), { contentsBase64: "AP8B", mimeType: "image/png" });
+  assert.deepEqual(await request("index", storedPath), { contentsBase64: "AIAC", mimeType: "image/png" });
+  assert.deepEqual(await request({ oid }), await request("head"));
+  assert.deepEqual(await request("head", "deleted.png"), { contentsBase64: null });
+  await assert.rejects(request("head", "../outside.png"), /inside the repository/);
+  await assert.rejects(request("--help"), /Unsupported Git file version/);
 });

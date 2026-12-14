@@ -195,5 +195,5 @@ test("production RPC forwarding records browser source and actual adapted CLI pa
   assert.equal(rows[4].dynamicTools.state, "absent");
   assert.equal(JSON.stringify(declaration), before);
   // Verify the HTTP ingress labels its origin rather than using the backend default.
-  assert.match(source, /callAppServer\(message\.request, \{ source: "browser-rpc" \}\)/);
+  assert.match(source, /callAppServer\(requestForCli, \{ source: "browser-rpc" \}\)/);
 });

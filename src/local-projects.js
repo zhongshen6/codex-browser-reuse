@@ -54,10 +54,16 @@ function createLocalProjects({ filePath, defaultWorkspaceRoot = null }) {
         updatedAt: Number(project.updatedAt || 0)
       });
     }
+    // Browser host readers and project mutations share the official state file.
+    const appearances = Object.entries(state["project-appearances"] || {})
+      .filter(([, appearance]) => appearance != null);
+    const pinned = state["pinned-project-ids"];
     return {
       projects: list,
       projectOrder: list.map(project => project.id),
-      selectedProject: state["selected-project"] || null
+      selectedProject: state["selected-project"] || null,
+      projectAppearances: Object.fromEntries(appearances),
+      pinnedProjectIds: Array.isArray(pinned) ? pinned.filter(id => typeof id === "string") : []
     };
   }
 
@@ -142,7 +148,34 @@ function createLocalProjects({ filePath, defaultWorkspaceRoot = null }) {
       case "setAppearance": {
         const id = String(params.projectId || "");
         if (!projects[id]) throw new Error("Project not found");
-        state["project-appearances"] = { ...(state["project-appearances"] || {}), [id]: params.appearance ?? null };
+        const appearances = { ...state["project-appearances"] };
+        if (params.appearance == null) delete appearances[id];
+        else appearances[id] = params.appearance;
+        state["project-appearances"] = appearances;
+        result = { success: true };
+        break;
+      }
+      case "setPinnedProjects": {
+        const { projectIds } = params;
+        if (projectIds !== undefined && (!Array.isArray(projectIds) ||
+            !projectIds.every(id => typeof id === "string"))) {
+          throw new Error("Pinned project IDs must be an array of strings");
+        }
+        // Keep IDs from the desktop catalog, including entries owned by other hosts.
+        if (projectIds === undefined) delete state["pinned-project-ids"];
+        else state["pinned-project-ids"] = [...new Set(projectIds)];
+        result = { success: true };
+        break;
+      }
+      case "setSelection": {
+        const { selection } = params;
+        if (selection != null && (selection.type !== "local" ||
+            typeof selection.projectId !== "string" || !Object.hasOwn(projects, selection.projectId))) {
+          throw new Error("Selected project is unavailable");
+        }
+        state["selected-project"] = selection == null ? null : {
+          type: "local", projectId: selection.projectId
+        };
         result = { success: true };
         break;
       }

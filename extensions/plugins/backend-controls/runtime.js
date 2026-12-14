@@ -5,7 +5,7 @@
     cancel: "\u53d6\u6d88",
     close: "\u5173\u95ed"
   };
-  const icons = { restart: "refresh-ccw-5fc35ace821e.svg", stop: "power-c96d66432eea.svg" };
+  const icons = { restart: "refresh.svg", stop: "power.svg" };
 
   function createControlClient(win, { pause = ms => new Promise(resolve => win.setTimeout(resolve, ms)) } = {}) {
     // Mount-aware URLs work both locally and through the configured deployment prefix.
@@ -36,7 +36,7 @@
         // A responding old instance is not proof that the restart has completed.
         // Bound retries even when individual probes take longer than their interval.
         const started = Date.now();
-        for (let attempt = 0; attempt < 120 && active() && Date.now() - started < 90000; attempt++) {
+        for (let attempt = 0; attempt < 400 && active() && Date.now() - started < 300000; attempt++) {
           await pause(750);
           if (!active()) return false;
           try {
@@ -72,8 +72,8 @@
 
     async function loadIcon(action) {
       if (!iconCache.has(action)) {
-        // Reuse the packaged Lucide SVGs rather than introducing a separate icon system.
-        const url = `${win.__codexBrowserBasePath || "/"}assets/${icons[action]}`;
+        // Bundle stable icon paths with this extension.
+        const url = `${win.__codexBrowserBasePath || "/"}__extensions/plugins/backend-controls/${icons[action]}`;
         iconCache.set(action, win.fetch(url).then(response => {
           if (!response.ok) throw new Error("Icon unavailable");
           return response.text();
@@ -196,14 +196,17 @@
       frame = null;
       if (disposed) return;
       for (const button of owned) if (!button.isConnected) owned.delete(button);
-      const archive = doc.querySelector('button[data-settings-panel-slug="data-controls"]');
+      const archive = doc.querySelector('button[data-settings-panel-slug="archived-chats"]') ||
+        doc.querySelector('button[data-settings-panel-slug="data-controls"]');
       if (!archive) return;
       const parent = archive.parentElement;
       // Official navigation remounts on route changes; recreate only missing owned controls.
+      let previous = archive;
       for (const action of ["restart", "stop"]) {
-        if (!parent.querySelector(`[data-backend-action="${action}"]`)) {
-          parent.append(createButton(archive, action));
-        }
+        const existing = parent.querySelector(`[data-backend-action="${action}"]`);
+        const button = existing || createButton(archive, action);
+        if (previous.nextElementSibling !== button) previous.after(button);
+        previous = button;
       }
     }
 
@@ -213,11 +216,18 @@
       if (frame === null) frame = win.requestAnimationFrame(update);
     });
     const install = () => { observer.observe(doc.body, { childList: true, subtree: true }); update(); };
+    const onVisible = () => {
+      if (doc.visibilityState !== "visible") return;
+      if (frame !== null) win.cancelAnimationFrame(frame);
+      update();
+    };
+    doc.addEventListener("visibilitychange", onVisible);
     // Extension tags live in head and can execute before the body exists.
     if (doc.body) install();
     else doc.addEventListener("DOMContentLoaded", install, { once: true });
     const controller = {
       dispose() {
+        doc.removeEventListener("visibilitychange", onVisible);
         // Cancel pending DOM work and prevent asynchronous restart checks from reloading later.
         disposed = true;
         observer.disconnect();

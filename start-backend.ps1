@@ -5,7 +5,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $project = $PSScriptRoot
 $serverFile = Join-Path $project 'src\server.js'
-$rendererIndex = Join-Path $project 'runtime\codex-frontend-26.917.9434\webview\index.html'
 $logs = Join-Path $project 'logs'
 $pidFile = Join-Path $logs 'browser-backend.pid'
 $stdoutFile = Join-Path $logs 'browser-backend.stdout.log'
@@ -14,12 +13,15 @@ $stderrFile = Join-Path $logs 'browser-backend.stderr.log'
 if (-not (Test-Path -LiteralPath $serverFile -PathType Leaf)) {
     throw "Backend entry point not found: $serverFile"
 }
-if (-not (Test-Path -LiteralPath $rendererIndex -PathType Leaf)) {
-    throw "Packaged Codex frontend not found: $rendererIndex"
-}
 # Startup is fully offline; neither system Node nor npm participates.
 . (Join-Path $project 'tools\bundled-runtime.ps1')
 $node = Get-BundledNodePath -ProjectPath $project
+$rendererRoot = & $node -e 'console.log(require(process.argv[1]).PACKAGED_FRONTEND_ROOT)' (Join-Path $project 'src\frontend-assets.js')
+if ($LASTEXITCODE -ne 0) { throw 'Invalid frontend configuration.' }
+$rendererIndex = Join-Path $project (Join-Path $rendererRoot 'index.html')
+if (-not (Test-Path -LiteralPath $rendererIndex -PathType Leaf)) {
+    throw "Packaged Codex frontend not found: $rendererIndex"
+}
 New-Item -ItemType Directory -Path $logs -Force | Out-Null
 $basePath = & $node -e 'console.log(require(process.argv[1]).loadDeployment(process.argv[2]).basePath)' `
     (Join-Path $project 'src\deployment.js') $project
@@ -136,7 +138,10 @@ function Invoke-BackendHttpRequest {
 }
 
 $httpReady = $false
-for ($attempt = 0; $attempt -lt 40; $attempt++) {
+# A clean installation prepares the complete renderer before listening.
+# Stop immediately on process exit; allow a slower disk time for the first build.
+$startupDeadline = [DateTime]::UtcNow.AddMinutes(4)
+while ([DateTime]::UtcNow -lt $startupDeadline) {
     Start-Sleep -Milliseconds 500
     if ($backend.HasExited) { break }
     try {

@@ -11,7 +11,7 @@ function fixture() {
   const inputs = [];
   const listeners = new Map();
   const host = {
-    File, setTimeout, clearTimeout,
+    File, setTimeout, clearTimeout, crypto, btoa,
     addEventListener: (name, fn) => listeners.set(name, fn),
     removeEventListener: (name, fn) => {
       if (listeners.get(name) === fn) listeners.delete(name);
@@ -33,6 +33,29 @@ function fixture() {
   };
   return { api: createAttachments(host), inputs, listeners };
 }
+
+test("the host picker returns verified backend paths and keeps duplicate names separate", async () => {
+  const { api, inputs } = fixture();
+  const writes = [];
+  const context = { directory: "C:/temp", request: async (op, target, payload) => {
+    writes.push([op, Buffer.from(payload.dataBase64, "base64").toString()]);
+    return { path: target };
+  } };
+  const files = api.pickHostFiles({ acceptedFileExtensions: ["txt", ".md"] }, context);
+  assert.equal(inputs[0].clicked, true);
+  assert.equal(inputs[0].accept, ".txt,.md");
+  inputs[0].files = [new File(["hello"], "a.txt"), new File([], "a.txt")];
+  inputs[0].dispatch("change");
+  const [a, b] = await files;
+  assert.equal(a.label, "a.txt");
+  assert.equal(a.fsPath, a.path);
+  assert.notEqual(a.path, b.path);
+  assert.deepEqual(writes, [["write", "hello"], ["write", ""]]);
+  const pending = api.pickHostFiles({ imagesOnly: true }, context);
+  assert.equal(inputs[1].accept, "image/*");
+  inputs[1].dispatch("cancel");
+  assert.deepEqual(await pending, []);
+});
 
 test("clipboard snapshots survive event expiry and preserve names, bytes and empty files", async () => {
   const { api } = fixture();

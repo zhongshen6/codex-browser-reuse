@@ -3,6 +3,8 @@ const path = require("node:path");
 const { BUILD_INPUTS, FRONTEND_ROOT } = require("./frontend-assets");
 
 const BUILD_DIRECTORY = "runtime/frontend-build";
+// Compression settings are independent of the hash of the decoded bytes.
+const BROTLI_QUALITY = 11;
 
 function fileStamp(filename) {
   const stat = fs.statSync(filename);
@@ -15,13 +17,15 @@ function sameStamp(left, right) {
   return left?.size === right?.size && left?.mtimeMs === right?.mtimeMs;
 }
 
-function createPrebuiltFrontend(projectRoot) {
-  const directory = path.join(projectRoot, BUILD_DIRECTORY);
+function createPrebuiltFrontend(projectRoot, build = {}) {
+  const rendererRoot = build.root || FRONTEND_ROOT;
+  const inputs = build.inputs || BUILD_INPUTS;
+  const directory = path.join(projectRoot, build.directory || BUILD_DIRECTORY);
   const manifestPath = path.join(directory, "manifest.json");
   let lastStamp;
   let manifest;
 
-  function lookup(filename, sourceStat, context) {
+  function version(context) {
     try {
       const stamp = fileStamp(manifestPath);
       // A manual rebuild becomes visible without restarting the HTTP process.
@@ -29,17 +33,22 @@ function createPrebuiltFrontend(projectRoot) {
         manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
         lastStamp = stamp;
       }
-      if (manifest.format !== 1 || JSON.stringify(manifest.context) !== JSON.stringify(context)) return null;
-      // Relative identities allow moving the complete project directory.
-      const relative = path.relative(projectRoot, filename).split(path.sep).join("/");
-      if (!relative.startsWith(`${FRONTEND_ROOT}/assets/`)) return null;
-      const entry = manifest.assets[relative];
-      if (!entry || !sameStamp(entry.input, sourceStat)) return null;
-      // Adapter changes affect output even when the official asset is unchanged.
-      // A mismatch always returns control to current-byte adaptation.
-      for (const input of BUILD_INPUTS) {
+      if (manifest.format !== 2 || !/^[a-f0-9]{24}$/.test(manifest.version) ||
+          JSON.stringify(manifest.context) !== JSON.stringify(context)) return null;
+      for (const input of inputs) {
         if (!sameStamp(manifest.inputs[input], fileStamp(path.join(projectRoot, input)))) return null;
       }
+      return manifest.version;
+    } catch { return null; }
+  }
+
+  function filesFor(filename, sourceStat) {
+    try {
+      // Relative identities allow moving the complete project directory.
+      const relative = path.relative(projectRoot, filename).split(path.sep).join("/");
+      if (!relative.startsWith(`${rendererRoot}/assets/`)) return null;
+      const entry = manifest.assets[relative];
+      if (!entry || !sameStamp(entry.input, sourceStat)) return null;
       const files = {};
       // Missing compressed variants are negotiable; missing plain output is not.
       for (const [encoding, artifact] of Object.entries(entry.files)) {
@@ -59,7 +68,20 @@ function createPrebuiltFrontend(projectRoot) {
     }
   }
 
-  return { lookup };
+  function complete(names, context) {
+    // Validate the shared build inputs once, not once per chunk at startup.
+    if (!version(context) || manifest.brotliQuality !== BROTLI_QUALITY ||
+        !names.length || Object.keys(manifest.assets || {}).length !== names.length) return false;
+    return names.every(name => {
+      const filename = path.join(projectRoot, rendererRoot, "assets", name);
+      const files = filesFor(filename, fs.statSync(filename, { throwIfNoEntry: false }));
+      return files?.identity && files.gzip && files.br;
+    });
+  }
+  function lookup(filename, sourceStat, context) {
+    return version(context) ? filesFor(filename, sourceStat) : null;
+  }
+  return { lookup, version, complete };
 }
 
-module.exports = { BUILD_DIRECTORY, fileStamp, sameStamp, createPrebuiltFrontend };
+module.exports = { BUILD_DIRECTORY, BROTLI_QUALITY, fileStamp, sameStamp, createPrebuiltFrontend };

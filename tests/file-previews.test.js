@@ -44,6 +44,18 @@ test("text sampling handles split UTF-8 and rejects binary contents", t => {
   assert.equal(fileMetadata(write("invalid.dat", Buffer.from([255, 254]))).contentKind, "binary");
 });
 
+test("inspection returns metadata without sampling when the renderer omits or limits it", t => {
+  const write = fixture(t);
+  const target = write("preview.txt", Buffer.from("sample"));
+  const metadata = fileMetadata(target, 64, { sampleContent: false });
+  assert.equal(metadata.isFile, true);
+  assert.equal(metadata.sizeBytes, 6);
+  assert.equal(metadata.contentKind, null);
+  assert.ok(metadata.createdAtMs === null || metadata.createdAtMs > 0);
+  assert.equal(fileMetadata(target, 64, { contentSampleMaxFileBytes: 5 }).contentKind, null);
+  assert.equal(fileMetadata(target, 64, { contentSampleMaxFileBytes: 6 }).contentKind, "text");
+});
+
 test("Office ZIPs use lossless binary reads without a UTF-8 copy", t => {
   const write = fixture(t);
   const bytes = Buffer.from([0x50, 0x4b, 3, 4, 0, 255]);

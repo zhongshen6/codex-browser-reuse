@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const { createRequire } = require("node:module");
 
 const project = path.resolve(__dirname, "..");
+const { PACKAGED_FRONTEND_ROOT } = require("../src/frontend-assets");
 // Preserve server-relative module resolution while simulating a moved __dirname.
 const serverRequire = createRequire(path.join(project, "src", "server.js"));
 const serverSource = fs.readFileSync(path.join(project, "src", "server.js"), "utf8");
@@ -34,8 +35,7 @@ test("project-owned paths follow relocation rather than the caller working direc
   ]) {
     const state = bootstrap(directory);
     assert.equal(state.workspaceRoot, path.resolve(directory));
-    assert.equal(state.root,
-      path.join(directory, "runtime", "codex-frontend-26.917.9434", "webview"));
+    assert.equal(state.root, path.join(directory, PACKAGED_FRONTEND_ROOT));
     assert.equal(state.extensionsConfigPath, path.join(directory, "extensions", "config.json"));
     assert.notEqual(state.workspaceRoot, process.cwd());
   }

@@ -88,6 +88,41 @@
     });
   }
 
+  async function pickHostFiles({ kind, acceptedFileExtensions, allowMultiple = true, imagesOnly = false } = {},
+    { directory, request }) {
+    // A directory in the desktop protocol is a backend path, not a browser upload.
+    if (kind === "directory") {
+      const selected = host.prompt("\u8bf7\u8f93\u5165\u540e\u7aef\u7535\u8111\u4e0a\u7684\u6587\u4ef6\u5939\u7edd\u5bf9\u8def\u5f84", "");
+      const root = selected?.trim().replace(/^"(.+)"$/, "$1");
+      if (!root) return [];
+      const folder = await request("stat", root);
+      if (folder.kind !== "directory") throw new Error("Expected a directory");
+      const sep = folder.path.includes("\\") ? "\\" : "/";
+      return [{ label: folder.name || folder.path, fsPath: folder.path,
+        path: folder.path.replace(/[\\/]$/, "") + sep }];
+    }
+    const accept = imagesOnly ? ["image/*"] : acceptedFileExtensions?.map(ext => `.${ext.replace(/^\./, "")}`);
+    const files = await pickFiles({ accept, allowMultiple, imagesOnly });
+    for (const file of files) {
+      validateFile(file);
+      if (!file.name || /[\\/:]/.test(file.name) || /^\.+$/.test(file.name)) throw new Error("Invalid attachment name");
+    }
+    const result = [];
+    // Preserve selection order and bound memory to one encoded file. A fresh
+    // directory per file keeps duplicate names intact in the official composer.
+    for (const file of files) {
+      const target = `${directory}/${host.crypto.randomUUID()}/${file.name}`;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+      const saved = await request("write", target, { dataBase64: host.btoa(binary) });
+      result.push({ label: file.name, fsPath: saved.path, path: saved.path });
+    }
+    return result;
+  }
+
   async function requireImagePath(pendingPath) {
     const filePath = await pendingPath;
     // A preview data URL is not proof that the CLI can access the image.
@@ -95,5 +130,5 @@
     return filePath;
   }
 
-  return { MAX_BYTES, clipboardFiles, snapshotTransfer, validateFile, pickFiles, requireImagePath };
+  return { MAX_BYTES, clipboardFiles, snapshotTransfer, validateFile, pickFiles, pickHostFiles, requireImagePath };
 });

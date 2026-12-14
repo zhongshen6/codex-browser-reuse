@@ -29,7 +29,8 @@
     let frame = null;
     let status = null;
     let icon = null;
-    const iconPromise = win.fetch(`${win.__codexBrowserBasePath || "/"}assets/refresh-ccw-5fc35ace821e.svg`)
+    // The extension ships its own icon so renderer bundle hashes can change.
+    const iconPromise = win.fetch(`${win.__codexBrowserBasePath || "/"}__extensions/plugins/reload-configuration/refresh.svg`)
       .then(response => response.ok ? response.text() : "")
       .then(text => new win.DOMParser().parseFromString(text, "image/svg+xml").querySelector("svg"))
       .then(value => { icon = value; for (const button of owned) setIcon(button); })
@@ -136,6 +137,12 @@
       if (frame === null) frame = win.requestAnimationFrame(update);
     });
     const mount = () => { update(); observer.observe(doc.body, { childList: true, subtree: true }); };
+    const onVisible = () => {
+      if (doc.visibilityState !== "visible") return;
+      if (frame !== null) win.cancelAnimationFrame(frame);
+      update();
+    };
+    doc.addEventListener("visibilitychange", onVisible);
     if (doc.body) mount();
     else doc.addEventListener("DOMContentLoaded", mount, { once: true });
     const controller = { receiveState, reload, iconReady: iconPromise, dispose() {
@@ -143,6 +150,7 @@
       observer.disconnect();
       win.removeEventListener("codex:cli-runtime-state", onState);
       doc.removeEventListener("DOMContentLoaded", mount);
+      doc.removeEventListener("visibilitychange", onVisible);
       if (frame !== null) win.cancelAnimationFrame(frame);
       for (const button of owned) button.remove();
       status?.remove();

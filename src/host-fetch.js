@@ -1,19 +1,21 @@
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { resolveMx } = require("node:dns/promises");
+const { PREVIEW_MAX_BYTES, previewMime } = require("./file-previews");
+const { listCustomAgents } = require("./custom-agents");
 
 const HOST_FETCH_REQUESTS = new Set([
-  "ensure-directory", "git-origins", "worktree-shell-environment-config",
+  "ensure-directory", "paths-exist", "git-origins", "workspace-root-options", "worktree-shell-environment-config",
   "codex-command-keymap-state", "email-domain-mail-provider", "ambient-suggestions",
-  "home-directory",
+  "home-directory", "custom-agents",
   "set-remote-control-connections-enabled", "set-remote-wsl-connections-enabled",
   "projectless-thread-cwd", "projectless-workspace-root",
-  "wsl-bash-availability", "third-party-notices"
+  "wsl-bash-availability", "third-party-notices", "read-git-file-binary", "review-comments"
 ]);
 
 // Desktop host requests are not CLI method names. Adapt only verified contracts.
 function createHostFetch({ rpc, resolvePath, execFile, gitAvailable, codexHome,
-  homeDir, projectRoots, settings, projectlessWorkspaces, hostCapabilities,
+  homeDir, projectRoots, workspaceProjects, settings, projectlessWorkspaces, hostCapabilities, reviewComments,
   dnsLookup = resolveMx, dnsTimeoutMs = 3000 }) {
   async function cli(method, params) {
     const message = await rpc({ id: `host-fetch-${randomUUID()}`, method, params });
@@ -39,6 +41,26 @@ function createHostFetch({ rpc, resolvePath, execFile, gitAvailable, codexHome,
     catch { return fallback; } // Official readers fall back on malformed JSON.
   }
 
+  async function findExistingPaths(paths) {
+    if (!Array.isArray(paths) || paths.some(filePath => typeof filePath !== "string")) {
+      throw new Error("paths must be an array of paths");
+    }
+    const uniquePaths = new Map(paths.map(filePath => [filePath, resolvePath(filePath)]));
+    const results = await Promise.all([...uniquePaths].map(async ([original, resolved]) => {
+      try {
+        await cli("fs/getMetadata", { path: resolved });
+        return original;
+      } catch (error) {
+        // The CLI wraps filesystem errors in JSON-RPC without a separate errno.
+        if (error.code === "CLI_REQUEST_FAILED" &&
+            /(?:\(os error (?:2|3)\)|\bos error (?:2|3)$|no such file or directory)/i.test(error.message)) return null;
+        throw error;
+      }
+    }));
+    const existing = new Set(results.filter(filePath => filePath !== null));
+    return { existingPaths: paths.filter(filePath => existing.has(filePath)) };
+  }
+
   async function git(cwd, args) {
     const result = await execFile("git", args, { cwd, timeout: 10000 });
     return result.stdout.trim();
@@ -54,15 +76,24 @@ function createHostFetch({ rpc, resolvePath, execFile, gitAvailable, codexHome,
   }
 
   async function origins(params) {
-    const dirs = params.dirs?.length ? params.dirs : projectRoots();
-    if (!Array.isArray(dirs) || dirs.some(dir => typeof dir !== "string")) {
+    if (params.dirs != null && (!Array.isArray(params.dirs) ||
+        params.dirs.some(dir => typeof dir !== "string"))) {
       throw new Error("dirs must be an array of paths");
     }
+    const dirs = params.dirs?.length ? params.dirs : projectRoots();
     if (!await gitAvailable()) return { origins: [], homeDir, available: false };
     const results = [];
     // Deduplicate paths, not repositories: nested workspace roots have separate entries.
     for (const value of new Set(dirs)) {
-      const cwd = resolvePath(value, { mustExist: true });
+      // The renderer can include an empty root while the active thread loads.
+      if (!value.trim()) continue;
+      let cwd;
+      try { cwd = resolvePath(value, { mustExist: true }); }
+      catch (error) {
+        // Offline or deleted roots should not suppress the other repositories.
+        if (["ENOENT", "ENOTDIR"].includes(error.code) || error.message === "path does not exist") continue;
+        throw error;
+      }
       const root = await repository(cwd);
       if (!root) continue;
       const commonDir = await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -72,6 +103,61 @@ function createHostFetch({ rpc, resolvePath, execFile, gitAvailable, codexHome,
       results.push({ dir: cwd, root, commonDir, originUrl });
     }
     return { origins: results, homeDir };
+  }
+
+  async function readGitFileBinary({ cwd: requestedCwd, path: filePath, ref }) {
+    if (typeof filePath !== "string" || !filePath || filePath.includes("\0")) {
+      throw new Error("A repository file path is required");
+    }
+    const objectId = ref?.oid;
+    const validObjectId = typeof objectId === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(objectId);
+    if (ref !== "head" && ref !== "index" && !validObjectId) throw new Error("Unsupported Git file version");
+    const missing = { contentsBase64: null };
+    if (!await gitAvailable()) return missing;
+    const cwd = resolvePath(requestedCwd, { mustExist: true });
+    const root = await repository(cwd);
+    if (!root) return missing;
+    const relative = path.relative(root, path.resolve(root, filePath));
+    if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+      throw new Error("Git file path must be inside the repository");
+    }
+    const repositoryPath = relative.split(path.sep).join("/");
+    // Git object reads share no filters with the working tree. Paths are
+    // literal and refs are limited to the renderer's three selectors.
+    const selector = validObjectId ? objectId : (ref === "head" ? "HEAD:" : ":") + repositoryPath;
+    try {
+      const { stdout } = await execFile("git", ["cat-file", "blob", selector], {
+        cwd: root, timeout: 10000, encoding: "buffer", maxBuffer: PREVIEW_MAX_BYTES
+      });
+      return { contentsBase64: stdout.toString("base64"),
+        mimeType: previewMime[path.extname(filePath).toLowerCase()] ?? null };
+    } catch (error) {
+      // Deleted files and missing sides of a diff have no blob to display.
+      if (error.code === 128 && /invalid object name|bad file|not in the index|does not exist|not a valid object name/i.test(String(error.stderr))) {
+        return missing;
+      }
+      throw error;
+    }
+  }
+
+  function workspaceRootOptions({ canonicalizeRoots = [] }) {
+    if (!Array.isArray(canonicalizeRoots) || canonicalizeRoots.some(root => typeof root !== "string")) {
+      throw new Error("canonicalizeRoots must be an array of paths");
+    }
+    const labels = new Map();
+    for (const project of workspaceProjects()) {
+      for (const root of project.rootPaths) if (!labels.has(root)) labels.set(root, project.name);
+    }
+    // Canonicalize candidates without adding them to the saved project list.
+    const canonicalPaths = new Map();
+    for (const root of new Set([...labels.keys(), ...canonicalizeRoots])) {
+      try { canonicalPaths.set(root, resolvePath(root, { mustExist: true })); }
+      catch (error) {
+        if (!["ENOENT", "ENOTDIR"].includes(error.code) && error.message !== "path does not exist") throw error;
+      }
+    }
+    return { roots: [...labels.keys()], labels: Object.fromEntries(labels),
+      canonicalPathByRoot: Object.fromEntries(canonicalPaths) };
   }
 
   async function shellEnvironment(params) {
@@ -144,6 +230,36 @@ function createHostFetch({ rpc, resolvePath, execFile, gitAvailable, codexHome,
     return { file: valid ? { ...file, projectRoot: root } : { ...empty, projectRoot: root } };
   }
 
+  function handleReviewComments({ operation, threadId, to, edit, reviewKey, comments }) {
+    const validId = id => typeof id === "string" && id.length > 0 && id.length <= 256;
+    const objects = entries => Array.isArray(entries) && entries.every(entry => entry &&
+      typeof entry === "object" && !Array.isArray(entry));
+    if (validId(threadId)) {
+      switch (operation) {
+        case "read": return reviewComments.read(threadId);
+        case "edit":
+          if (validId(edit?.id) && objects(edit.removed) && objects(edit.added) && edit.added.every(entry =>
+            objects([entry.comment]) && Number.isSafeInteger(entry.index) && entry.index >= 0)) {
+            return reviewComments.edit(threadId, edit);
+          }
+          break;
+        case "transfer": if (validId(to)) return reviewComments.transfer(threadId, to); break;
+        case "removeReviewThread":
+          if (reviewKey == null || typeof reviewKey === "string") return reviewComments.removeReviewThread(threadId, reviewKey);
+          break;
+        case "readReview": return reviewComments.readReview(threadId);
+        case "appendReview":
+          if (objects(comments) && comments.every(comment =>
+            typeof comment.position?.path === "string" && objects(comment.content))) {
+            return reviewComments.appendReview(threadId, comments);
+          }
+          break;
+      }
+    }
+    // Reject invalid edits before any shared comment state changes.
+    throw new Error("Invalid review comments request");
+  }
+
   return async (name, params = {}) => {
     if (!HOST_FETCH_REQUESTS.has(name)) {
       throw Object.assign(new Error(`Unsupported host request: ${name}`),
@@ -155,12 +271,17 @@ function createHostFetch({ rpc, resolvePath, execFile, gitAvailable, codexHome,
         { status: 501, code: "BRIDGE_UNSUPPORTED_HOST" });
     }
     switch (name) {
+      case "custom-agents": return listCustomAgents(cli, codexHome, params.roots);
+      case "review-comments": return handleReviewComments(params);
       case "ensure-directory":
         await cli("fs/createDirectory", {
           path: resolvePath(params.path), recursive: true
         });
         return {}; // Official success envelope, emitted only after CLI completion.
+      case "paths-exist": return findExistingPaths(params.paths);
       case "git-origins": return origins(params);
+      case "read-git-file-binary": return readGitFileBinary(params);
+      case "workspace-root-options": return workspaceRootOptions(params);
       case "worktree-shell-environment-config": return shellEnvironment(params);
       case "codex-command-keymap-state": return keymap();
       case "email-domain-mail-provider": return mailProvider(params);

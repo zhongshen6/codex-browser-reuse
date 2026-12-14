@@ -180,6 +180,11 @@ test("bridge rejects disabled requests locally and settles the official fetch en
   assert.equal(JSON.parse(replies[0].bodyJsonString).code, "FRONTEND_EXTENSION_DISABLED");
   assert.equal(calls.length, 0);
   assert.equal(telemetry[0].category, "extension-policy");
+  assert.equal(context.dispatch({ type: "heartbeat-automation-thread-state-changed" }), false);
+  assert.equal(telemetry[1].outcome, "blocked");
+  assert.equal(telemetry[1].status, undefined);
+  assert.equal(replies.length, 1);
+  assert.equal(calls.length, 0);
   assert.equal(context.dispatch({ type: "mcp-request",
     request: { id: 0, method: "model/list" } }), true);
 });

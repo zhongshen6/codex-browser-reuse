@@ -75,7 +75,7 @@ async function runRestartWorker({
   // Reuse the existing portable launcher and its PID, readiness and logging checks.
   const result = await start("powershell.exe", [
     "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", entry, "-Port", String(port)
-  ], { cwd: projectRoot, windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 });
+  ], { cwd: projectRoot, windowsHide: true, timeout: 300000, maxBuffer: 1024 * 1024 });
   return result;
 }
 

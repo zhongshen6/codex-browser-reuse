@@ -7,7 +7,9 @@ const { randomUUID } = require("node:crypto");
 const { createDesktopNotifications } = require("./desktop-notifications");
 const { pruneThreadNotifications } = require("./notification-history");
 const { createDesktopSettings } = require("./desktop-settings");
-const { FRONTEND_ROOT, RENDERER_ASSET_TARGETS, buildContext, transformFrontend } = require("./frontend-assets");
+const { NEXT_FRONTEND, PACKAGED_FRONTEND_ROOT, activeFrontendBuild,
+  RENDERER_ASSET_TARGETS, buildContext, transformFrontend, versionedDeployment } = require("./frontend-assets");
+const { currentRendererTargets, adaptCurrentRenderer } = require("./renderer-current-adapter");
 const { PREVIEW_MAX_BYTES, previewMime, fileMetadata, readPreviewFile, previewByteRange } = require("./file-previews");
 const { createQueuedFollowUpSendLockHandler } = require("./queued-follow-up-send-locks");
 const { createLanAccessGuard, isLoopback } = require("./lan-auth");
@@ -15,6 +17,12 @@ const { loadDeployment } = require("./deployment");
 const { createOptionalGit, unavailableGitResult } = require("./optional-git");
 const { createToolRegistrationLog } = require("./tool-registration-log");
 const { createHostFetch } = require("./host-fetch");
+const { createReviewComments } = require("./review-comments");
+const { adaptBrowserRpc } = require("./browser-rpc");
+const { createRecentTurns } = require("./recent-turns");
+const { createPinnedThreads } = require("./pinned-threads");
+const { workspaceSearch } = require("./workspace-search");
+const { Readable } = require("node:stream");
 const { createHostCapabilities } = require("./host-capabilities");
 const bridgeDiagnostics = require("./bridge-diagnostics");
 const { createRequestDiagnostics } = require("./request-diagnostics");
@@ -29,7 +37,7 @@ const { createCliReloadController, createCliReloadHandler } = require("./cli-run
 
 // Source files live under src; data and packaged assets belong to the project root.
 const projectRoot = path.resolve(__dirname, "..");
-const root = path.join(projectRoot, FRONTEND_ROOT);
+const root = path.join(projectRoot, PACKAGED_FRONTEND_ROOT);
 const extensionsRoot = path.join(projectRoot, "extensions");
 const extensionsConfigPath = path.join(extensionsRoot, "config.json");
 const extensionLoader = createExtensionLoader({
@@ -131,7 +139,8 @@ const mime = {
 // Fail closed before starting the CLI or notifications if credentials are invalid.
 const deployment = loadDeployment(projectRoot);
 // Request handlers stream prepared files, never running a compression codec.
-const staticResponses = createStaticResponder({ projectRoot, deployment, extensionLoader });
+const staticResponses = createStaticResponder({ projectRoot, deployment, extensionLoader,
+  frontend: activeFrontendBuild });
 const lanCredentialsFile = path.join(projectRoot, "config", "lan-auth.json");
 const allowRequest = createLanAccessGuard({ credentialsFile: lanCredentialsFile, deployment });
 
@@ -854,24 +863,30 @@ function readGlobalState() {
   }
 }
 
+function readPinState() {
+  try {
+    return JSON.parse(fs.readFileSync(globalStatePath, "utf8"));
+  } catch (error) {
+    // Only a fresh profile can safely start from empty state.
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+}
+
 function pinnedThreadIds() {
-  // Unlike optional project bootstrap, a failed read must not erase pin state.
-  const ids = JSON.parse(fs.readFileSync(globalStatePath, "utf8"))["pinned-thread-ids"];
+  const ids = readPinState()["pinned-thread-ids"];
   return Array.isArray(ids) ? ids.filter(id => typeof id === "string") : [];
 }
 
-function setThreadPinned(threadId, pinned) {
-  if (typeof threadId !== "string" || !threadId.trim() || typeof pinned !== "boolean") {
-    throw new Error("threadId and pinned are required");
-  }
+function updateLegacyPinnedThreads(update) {
   // Re-read immediately before writing so unrelated desktop state stays intact.
-  const state = JSON.parse(fs.readFileSync(globalStatePath, "utf8"));
+  const state = readPinState();
   const ids = Array.isArray(state["pinned-thread-ids"])
     ? state["pinned-thread-ids"].filter(id => typeof id === "string")
     : [];
-  state["pinned-thread-ids"] = pinned
-    ? [...ids.filter(id => id !== threadId), threadId]
-    : ids.filter(id => id !== threadId);
+  const next = update(ids);
+  if (ids.length === next.length && ids.every((id, index) => id === next[index])) return;
+  state["pinned-thread-ids"] = next;
   // Replace atomically; never leave a truncated global-state file on failure.
   const temporary = `${globalStatePath}.${randomUUID()}.tmp`;
   try {
@@ -880,8 +895,11 @@ function setThreadPinned(threadId, pinned) {
   } finally {
     if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
   }
-  return state["pinned-thread-ids"];
 }
+
+const pinnedThreads = createPinnedThreads({
+  rpc: callAppServer, readLegacy: pinnedThreadIds, updateLegacy: updateLegacyPinnedThreads
+});
 
 // Every reader, including native notifications, shares the same fresh source.
 const desktopSettingStore = createDesktopSettings({
@@ -1035,9 +1053,11 @@ function startAppServer() {
   });
   acceptCliMessages = true;
   let buffer = "";
+  // Large history pages can split a UTF-8 character across stdout chunks.
+  child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     if (appServer !== child || !acceptCliMessages) return;
-    buffer += chunk.toString();
+    buffer += chunk;
     for (;;) {
       const newline = buffer.indexOf("\n");
       if (newline < 0) break;
@@ -1524,6 +1544,7 @@ function writeServerResponse(message) {
   pendingServerRequests.delete(String(pending.id));
 }
 
+const dispatchBrowserRpc = createRecentTurns();
 const cliRuntimeReload = createCliReloadController({
   getProcess: () => appServer,
   start: startAppServer,
@@ -1574,6 +1595,7 @@ const handleCliReload = createCliReloadHandler({
   enabled: () => extensionLoader.isEnabled("plugins", "reload-configuration"),
   canReload: () => !handleBackendControl.isPending()
 });
+const reviewComments = createReviewComments();
 const server = http.createServer(async (request, response) => {
   // Network and authentication checks must precede every bridge or renderer route.
   if (!await allowRequest(request, response)) return;
@@ -1648,9 +1670,9 @@ const server = http.createServer(async (request, response) => {
   }
   if (url.pathname === "/__bridge/pinned-threads" && request.method === "GET") {
     try {
-      const threadIds = pinnedThreadIds();
+      const result = await pinnedThreads("list");
       response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-      response.end(JSON.stringify({ threadIds, serverOrderedThreadIds: [] }));
+      response.end(JSON.stringify(result));
     } catch (error) {
       response.writeHead(500, { "content-type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ error: String(error?.message || error) }));
@@ -1661,17 +1683,17 @@ const server = http.createServer(async (request, response) => {
     let body = "";
     request.on("data", chunk => {
       body += chunk;
-      if (body.length > 4096) request.destroy();
+      if (body.length > 1024 * 1024) request.destroy();
     });
-    request.on("end", () => {
+    request.on("end", async () => {
       try {
-        const { threadId, pinned } = JSON.parse(body || "{}");
-        setThreadPinned(threadId, pinned);
+        const { operation = "set", ...params } = JSON.parse(body || "{}");
+        const result = await pinnedThreads(operation, params);
         response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-        response.end(JSON.stringify({ success: true }));
+        response.end(JSON.stringify(result));
       } catch (error) {
-        response.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-        response.end(JSON.stringify({ error: String(error?.message || error) }));
+        response.writeHead(error.status || 400, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: String(error?.message || error), rpcError: error.rpcError }));
       }
     });
     return;
@@ -2032,6 +2054,39 @@ const server = http.createServer(async (request, response) => {
     });
     return;
   }
+  if (url.pathname === "/__bridge/workspace-search" && request.method === "POST") {
+    let body = "";
+    request.on("data", chunk => {
+      body += chunk;
+      if (body.length > 256 * 1024) request.destroy();
+    });
+    request.on("end", () => {
+      let payload;
+      try { payload = JSON.parse(body); } catch {}
+      if (!["search", "recentFiles"].includes(payload?.operation)) {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "Invalid workspace search operation" }));
+        return;
+      }
+      const controller = new AbortController();
+      // Closing the browser stream cancels the subprocess, including on navigation.
+      response.once("close", () => controller.abort());
+      const name = process.platform === "win32" ? "rg.exe" : "rg";
+      const bundled = path.join(path.dirname(codexExe), name);
+      const executable = fs.existsSync(bundled) ? bundled : name;
+      const records = workspaceSearch({ executable, resolvePath: resolveLocalPath,
+        operation: payload.operation, params: payload.params, signal: controller.signal });
+      response.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8",
+        "cache-control": "no-store, no-transform", "x-accel-buffering": "no" });
+      response.flushHeaders();
+      const stream = Readable.from((async function* () {
+        for await (const record of records) yield JSON.stringify(record) + "\n";
+      })());
+      response.once("close", () => stream.destroy());
+      stream.on("error", error => response.destroy(error)).pipe(response);
+    });
+    return;
+  }
   if (url.pathname === "/__bridge/host-fetch" && request.method === "POST") {
     let body = "";
     request.on("data", chunk => {
@@ -2047,8 +2102,9 @@ const server = http.createServer(async (request, response) => {
           rpc: callAppServer, resolvePath: resolveLocalPath, execFile: execFileAsync,
           gitAvailable: async () => (await systemGit.check()).available,
           codexHome, homeDir: os.homedir(),
-          projectRoots: () => projects.flatMap(project => project.rootPaths),
-          settings: readDesktopSettings, projectlessWorkspaces, hostCapabilities
+          projectRoots: () => localProjectStore.snapshot().projects.flatMap(project => project.rootPaths),
+          workspaceProjects: () => localProjectStore.snapshot().projects,
+          settings: readDesktopSettings, projectlessWorkspaces, hostCapabilities, reviewComments
         });
         const result = await handle(payload.request, payload.params);
         response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -2162,21 +2218,29 @@ const server = http.createServer(async (request, response) => {
       try {
         const payload = JSON.parse(body || "{}");
         const operation = payload.operation || "stat";
-        if (operation === "write") {
+        if (operation === "write" || operation === "save-text") {
           const target = resolveLocalPath(payload.path);
-          const parent = path.dirname(target);
-          fs.mkdirSync(parent, { recursive: true });
-          if (payload.expectedMtimeMs != null && fs.existsSync(target) &&
-              fs.statSync(target).mtimeMs !== Number(payload.expectedMtimeMs)) {
+          const isTextSave = operation === "save-text";
+          if (isTextSave && (typeof payload.content !== "string" ||
+              (payload.expectedMtimeMs !== null && !Number.isFinite(payload.expectedMtimeMs)))) {
+            throw new Error("Text content and a valid file revision are required");
+          }
+          const currentMtime = fs.statSync(target, { throwIfNoEntry: false })?.mtimeMs ?? null;
+          // A deleted file or a new file at the same path is a conflict too.
+          const conflict = isTextSave ? currentMtime !== payload.expectedMtimeMs :
+            currentMtime != null && payload.expectedMtimeMs != null && currentMtime !== Number(payload.expectedMtimeMs);
+          if (conflict) {
             response.writeHead(409, { "content-type": "application/json; charset=utf-8" });
-            response.end(JSON.stringify({ outcome: "conflict", mtimeMs: fs.statSync(target).mtimeMs }));
+            response.end(JSON.stringify({ outcome: "conflict", mtimeMs: currentMtime }));
             return;
           }
-          let bytes;
-          if (typeof payload.dataBase64 === "string") bytes = Buffer.from(payload.dataBase64, "base64");
-          else bytes = Buffer.from(String(payload.content ?? payload.text ?? ""), "utf8");
-          if (bytes.length > 40 * 1024 * 1024) throw new Error("file is too large");
-          fs.writeFileSync(target, bytes);
+          const bytes = !isTextSave && typeof payload.dataBase64 === "string"
+            ? Buffer.from(payload.dataBase64, "base64")
+            : Buffer.from(String(payload.content ?? payload.text ?? ""), "utf8");
+          if (bytes.length > PREVIEW_MAX_BYTES) throw new Error("file is too large");
+          if (!isTextSave) fs.mkdirSync(path.dirname(target), { recursive: true });
+          // A new text file must still be absent when the write opens it.
+          fs.writeFileSync(target, bytes, { flag: isTextSave && currentMtime === null ? "wx" : "w" });
           response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
           response.end(JSON.stringify({
             path: target, outcome: "saved", mtimeMs: fs.statSync(target).mtimeMs
@@ -2208,7 +2272,10 @@ const server = http.createServer(async (request, response) => {
         const target = resolveLocalPath(payload.path, { mustExist: true });
         if (operation === "metadata") {
           // Finish filesystem operations before committing success headers.
-          const metadata = fileMetadata(target, payload.contentSampleByteLimit);
+          const metadata = fileMetadata(target, payload.contentSampleByteLimit, {
+            sampleContent: payload.sampleContent !== false,
+            contentSampleMaxFileBytes: payload.contentSampleMaxFileBytes
+          });
           response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
           response.end(JSON.stringify(metadata));
           return;
@@ -2269,6 +2336,7 @@ const server = http.createServer(async (request, response) => {
           throw new Error("unsupported attachment");
         }
         const bytes = Buffer.from(dataBase64, "base64");
+        if (bytes.length === 0) throw new Error("attachment is empty");
         if (bytes.length > 16 * 1024 * 1024) throw new Error("attachment is too large");
         const directory = path.join(codexHome, "attachments", "browser-reuse");
         fs.mkdirSync(directory, { recursive: true });
@@ -2422,7 +2490,15 @@ const server = http.createServer(async (request, response) => {
       const startedAt = Date.now();
       try {
         message = JSON.parse(body);
-        const rpcMessage = await callAppServer(message.request, { source: "browser-rpc" });
+        const { generation } = cliRuntimeReload.snapshot();
+        const adapted = await adaptBrowserRpc(message, callAppServer);
+        // Scope the resume position to this login and CLI generation.
+        const session = !message.hostId || message.hostId === "local"
+          ? `${generation}:${request.lanCsrfToken}` : null;
+        const rpcMessage = await dispatchBrowserRpc(adapted, session, requestForCli => {
+          cliRuntimeReload.assertAvailable(generation);
+          return callAppServer(requestForCli, { source: "browser-rpc" });
+        });
         if (rpcMessage.error) requestDiagnostics.record({
           kind: "cli-forward", key: message.request?.method || "(invalid)", error: rpcMessage.error,
           traceId: request.headers["x-codex-trace"], durationMs: Date.now() - startedAt
@@ -2446,6 +2522,7 @@ const server = http.createServer(async (request, response) => {
   const browserAssets = {
     "/__bridge/browser-paths.js": "browser-paths.js",
     "/__bridge/bridge-diagnostics.js": "bridge-diagnostics.js",
+    "/__bridge/frontend-audit.js": "frontend-audit.js",
     "/__bridge/bridge.js": "bridge.js"
   };
   if (Object.hasOwn(browserAssets, url.pathname)) {
@@ -2498,21 +2575,15 @@ const server = http.createServer(async (request, response) => {
     });
     return;
   }
-  if (url.pathname === "/__bridge/message" && request.method === "POST") {
-    let body = "";
-    request.on("data", (chunk) => { body += chunk; });
-    request.on("end", () => {
-      try {
-        const message = JSON.parse(body);
-        events.push({ at: Date.now(), type: message?.type ?? "(unknown)" });
-        if (events.length > 200) events.shift();
-      } catch {}
-      response.writeHead(204);
-      response.end();
-    });
+  // Resolve only the static namespace after the ordinary session check.
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    request.resume();
+    response.writeHead(404);
+    response.end();
     return;
   }
-  const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
+  const versioned = url.pathname.match(/^\/__v\/([a-f0-9]{24})(\/assets\/.+)$/);
+  const pathname = versioned?.[2] ?? (url.pathname === "/" ? "/index.html" : url.pathname);
   let decoded;
   try { decoded = decodeURIComponent(pathname); } catch {
     response.writeHead(400); response.end(); return;
@@ -2531,11 +2602,12 @@ const server = http.createServer(async (request, response) => {
     if (path.extname(file) !== ".html") {
       const headers = {
         "content-type": mime[path.extname(file)] || "application/octet-stream",
-        ...(Object.hasOwn(RENDERER_ASSET_TARGETS, path.basename(file))
+        ...(versioned || Object.hasOwn(RENDERER_ASSET_TARGETS, path.basename(file)) ||
+            (NEXT_FRONTEND && currentRendererTargets.has(path.basename(file)))
           ? { "cache-control": "no-store" } : {})
       };
       // Prepared bytes already include router, plugin and deployment adaptations.
-      if (staticResponses.sendPrebuilt(request, response, file, stat, headers)) return;
+      if (staticResponses.sendPrebuilt(request, response, file, stat, headers, versioned?.[1])) return;
       if (Object.hasOwn(RENDERER_ASSET_TARGETS, path.basename(file))) {
         try {
           // Include the asset name: different lazy modules may share a stamp.
@@ -2556,15 +2628,28 @@ const server = http.createServer(async (request, response) => {
         }
         return;
       }
-      // Relative module imports stay intact; root resource literals follow the mount.
-      if (deployment.prefix && [".js", ".css", ".mjs"].includes(path.extname(file))) {
-        await staticResponses.sendBuffer(request, response,
-          deployment.rewriteResources(fs.readFileSync(file, "utf8")),
-          { "content-type": mime[path.extname(file)] });
+      const ext = path.extname(file);
+      const currentTarget = NEXT_FRONTEND && currentRendererTargets.has(path.basename(file));
+      // Core host patches also apply when the web app is mounted at /.
+      if (currentTarget || (deployment.prefix && [".js", ".css", ".mjs"].includes(ext))) {
+        try {
+          const source = fs.readFileSync(file, "utf8");
+          await staticResponses.sendBuffer(request, response,
+            NEXT_FRONTEND && ext === ".js"
+              ? adaptCurrentRenderer(file, source, deployment) : deployment.rewriteResources(source),
+            { ...headers, "cache-control": "no-store" });
+        } catch (error) {
+          console.error(error);
+          response.writeHead(500); response.end();
+        }
         return;
       }
-      await staticResponses.sendFile(request, response, file, stat,
-        { "content-type": mime[path.extname(file)] || "application/octet-stream" });
+      // The language packs and fonts already include an export content hash.
+      if (versioned && /\.(?:[a-f0-9]{8,})\.(?:json\.codex-gzip|woff2?|avif|png|svg|webp)$/i.test(file) &&
+          staticResponses.currentVersion() === versioned[1]) {
+        headers["cache-control"] = "private, max-age=31536000, immutable";
+      }
+      await staticResponses.sendFile(request, response, file, stat, headers);
       return;
     }
     fs.readFile(file, "utf8", (readError, html) => {
@@ -2580,7 +2665,13 @@ const server = http.createServer(async (request, response) => {
       // a localhost-only policy so its existing modules can load here.
       html = html.replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/i, "");
       // The packaged assets are relative to index.html, including on deep links.
-      html = html.replace("<head>", `<head><base href="${deployment.basePath}">`);
+      html = html.replace("<head>", `<head><base href="${deployment.basePath}"><script src="/__bridge/bridge-diagnostics.js"></script><script src="/__bridge/frontend-audit.js"></script>`);
+      if (NEXT_FRONTEND) {
+        // The current renderer accepts its initial route through an HTML meta tag.
+        const route = (url.pathname + url.search).replace(/[&"<>]/g,
+          value => ({ "&": "&amp;", '"': "&quot;", "<": "&lt;", ">": "&gt;" })[value]);
+        html = html.replace("</head>", `<meta name="initial-route" content="${route}"></head>`);
+      }
       // Only the initial declaration is fixed; runtime locale changes are
       // intentionally still owned by the official renderer.
       html = html.replace('<html lang="en"', '<html lang="zh-CN"');
@@ -2605,11 +2696,7 @@ const server = http.createServer(async (request, response) => {
       // Core transport loads before extension runtimes, which may wrap its
       // policy hooks but must not replace CLI or filesystem ownership.
       html = html.replace("</head>", `<script>window.__codexBrowserBasePath=${JSON.stringify(deployment.basePath)};window.__codexBrowserCsrfToken=${JSON.stringify(request.lanCsrfToken || "")};window.__codexBrowserCliGeneration=${JSON.stringify(cliRuntimeReload.snapshot().generation)};</script><script src="/__bridge/browser-paths.js"></script><script>window.__codexBrowserWorkspaceRoot=${JSON.stringify(workspaceRoot)};window.__codexBrowserCodexHome=${JSON.stringify(codexHome)};window.__codexBrowserProjectlessWorkspaceRoot=${projectlessRootJson};window.__codexBrowserThreadPaths=${threadPathsJson};window.__codexBrowserProjects=${projectJson};window.__codexBrowserSelectedProject=${selectedProjectJson};window.__codexBrowserThreadAssignments=${assignmentJson};window.__codexBrowserProjectlessThreadIds=${projectlessJson};window.__codexBrowserProjectOrder=${projectOrderJson};window.__codexBrowserSidebarProjectThreadOrders=${sidebarOrderJson};window.__codexBrowserDesktopSettings=${desktopSettingsJson};</script>${extensions}<script src="/__bridge/bridge.js"></script></head>`);
-      // The browser redacts diagnostics before queueing them; the backend
-      // applies the same rules again before persisting received telemetry.
-      html = html.replace('<script src="/__bridge/bridge.js"></script>',
-        '<script src="/__bridge/bridge-diagnostics.js"></script><script src="/__bridge/bridge.js"></script>');
-      html = deployment.rewriteResources(html);
+      html = versionedDeployment(deployment, staticResponses.currentVersion()).rewriteResources(html);
       const headers = {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store"
@@ -2627,7 +2714,7 @@ async function startHttpServer() {
   // Rebuild once, before accepting requests; unchanged restarts reuse disk output.
   try {
     const { ensureFrontendBuild } = require("../tools/build-frontend");
-    const result = await ensureFrontendBuild(projectRoot);
+    const result = await ensureFrontendBuild(projectRoot, { frontend: activeFrontendBuild });
     console.log(`Frontend build: ${result.rebuilt ? "rebuilt" : "reused"}`);
   } catch (error) {
     // Bandwidth optimization must not prevent otherwise valid plain responses.
